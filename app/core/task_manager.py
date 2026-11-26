@@ -1156,14 +1156,16 @@ class Task(TaskExecuteBase):
     async def _run_queue_extra_script(
         self, queue_id: str | uuid.UUID, if_key: str, path_key: str, label: str
     ) -> bool:
-        if self.stopped_manually or self.is_closing:
-            return False
-
         queue_uid = uuid.UUID(str(queue_id))
         if queue_uid not in Config.QueueConfig:
             return False
         queue_config = Config.QueueConfig[queue_uid]
         if not queue_config.get("Info", if_key):
+            return False
+        run_to_completion = if_key == "IfScriptAfterTask" and queue_config.get(
+            "Info", "RunAfterScriptOnStop"
+        )
+        if (self.stopped_manually or self.is_closing) and not run_to_completion:
             return False
 
         script_path = str(queue_config.get("Info", path_key) or "").strip()
@@ -1184,11 +1186,15 @@ class Task(TaskExecuteBase):
             type=protocol.TASK_NOTICE,
             data=WSTaskNoticeData(level="info", message=f"开始执行{label}"),
         )
-        if self.stopped_manually or self.is_closing:
-            return False
         # 只有配置了前后置脚本才加载执行工具，避免启动时连带加载通用专项。
         from app.task.general.tools import execute_script_task
-
+        if run_to_completion:
+            # 已退出游戏任务的收尾阶段无需等暂停或桌面借用。根任务的 finalizer 会等待此调用。
+            succeeded = await execute_script_task(Path(script_path), label)
+            if not succeeded:
+                logger.warning(f"{label}执行失败: {script_path}")
+                self._record_error(f"{label}执行失败")
+            return succeeded
         control = self.task_info.control
         while not self.stopped_manually and not self.is_closing:
             await control.wait_paused()

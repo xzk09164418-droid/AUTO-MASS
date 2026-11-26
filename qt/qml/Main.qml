@@ -107,7 +107,7 @@ Window {
                 hub.open(initialSection - 1)
                 if (returnAfter > 0) returnTimer.start()
             })
-        else
+        else if (!ownership.visible)
             hub.forceActiveFocus()
     }
 
@@ -227,13 +227,19 @@ Window {
 
     Shortcut {
         sequences: ["Esc", "Space"]
-        enabled: !root.booted
+        enabled: !root.booted && !ownership.visible
         onActivated: bootSeq.skip()
     }
 
     BackendPanel {
         anchors.fill: parent
         backend: root.backendEnabled && root.booted ? root.backend : null
+    }
+
+    OwnershipPrompt {
+        id: ownership
+        api: root.visible && root.visibility !== Window.Minimized && root.backendEnabled
+             && root.backend?.status === "ready" ? uiApi : null
     }
 
     // 电源操作倒计时：只在后端准备关机 / 睡眠等时出现，可取消

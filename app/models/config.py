@@ -322,6 +322,10 @@ class QueueConfig(ConfigBase):
         self.Info_ScriptAfterTask = ConfigItem(
             "Info", "ScriptAfterTask", "", FileValidator()
         )
+        ## 非交互恢复脚本可在手动停止时执行，并等待恢复请求提交完毕。
+        self.Info_RunAfterScriptOnStop = ConfigItem(
+            "Info", "RunAfterScriptOnStop", False, BoolValidator()
+        )
 
         ## Data ------------------------------------------------------------
         ## 上次定时启动时间
@@ -705,6 +709,14 @@ class GeneralConfig(ConfigBase):
         self.Run_HardTimeLimit = ConfigItem(
             "Run", "HardTimeLimit", 120, RangeValidator(1, 9999)
         )
+        ## 单次实际运行时限。0 保留旧配置的日志监控和独立补跑预算。
+        self.Run_AttemptTimeLimit = ConfigItem(
+            "Run", "AttemptTimeLimit", 0, RangeValidator(0, 9999)
+        )
+        ## 每账号每日启动次数，失败和手动调度均计入。
+        self.Run_DailyStartLimit = ConfigItem(
+            "Run", "DailyStartLimit", 0, RangeValidator(0, 9999)
+        )
         ## 代理次数限制
         self.Run_ProxyTimesLimit = ConfigItem(
             "Run", "ProxyTimesLimit", 0, RangeValidator(0, 9999)
@@ -713,7 +725,7 @@ class GeneralConfig(ConfigBase):
         self.Run_RunTimesLimit = ConfigItem(
             "Run", "RunTimesLimit", 3, RangeValidator(1, 9999)
         )
-        ## 运行时间限制（分钟）
+        ## 有日志时允许停滞的分钟数
         self.Run_RunTimeLimit = ConfigItem(
             "Run", "RunTimeLimit", 10, RangeValidator(1, 9999)
         )

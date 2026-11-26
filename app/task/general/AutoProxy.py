@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core import Config
+from app.core.general_daily_limit import reserve_daily_start
 from app.core.general_ownership import general_ownership
 from app.core.notify import should_send_result
 from app.core.ws import Publisher, protocol
@@ -315,25 +316,36 @@ class AutoProxyTask(ScriptAutoProxyBase):
         self.check_result = await self.check()
         if self.check_result != "Pass":
             return
+        daily_limit = self.script_config.get("Run", "DailyStartLimit")
+        if daily_limit and not await asyncio.to_thread(
+            reserve_daily_start, Config.database_path, self.script_info.script_id,
+            self.cur_user_item.user_id, self.curdate, daily_limit
+        ):
+            self.check_result = "已达每日启动上限，跳过本次运行"
+            self.cur_user_item.status = "跳过"
+            self.script_info.log = self.check_result
+            return
         await self.prepare()
         self.cur_user_item.status = "运行"
-        self._phase_deadline = time.monotonic() + self.run_timeout_seconds
+        attempt_limit = self.script_config.get("Run", "AttemptTimeLimit") * 60
+        remaining = (
+            self.remaining_hard_timeout_seconds() if attempt_limit else self.run_timeout_seconds
+        )
+        deadline = time.monotonic() + remaining
         try:
-            async with asyncio.timeout_at(self._phase_deadline):
+            async with asyncio.timeout_at(deadline):
                 await self.run_user_scripts_before()
             for attempt in range(self.script_config.get("Run", "RunTimesLimit")):
-                if time.monotonic() >= self._phase_deadline:
+                if time.monotonic() >= deadline:
                     self._set_result("任务总时限已耗尽", kind="timeout")
                     break
                 try:
-                    async with asyncio.timeout_at(self._phase_deadline):
-                        await self._run_attempt(
-                            use_restart=attempt > 0
-                            or self.script_info.script_id
-                            in self.task_info.desktop_restart_script_ids
-                        )
-                except TimeoutError:
-                    self._set_result("任务总时限已耗尽", kind="timeout")
+                    await self._run_timed_attempt(
+                        deadline,
+                        attempt_limit=attempt_limit,
+                        use_restart=attempt > 0
+                        or self.script_info.script_id in self.task_info.desktop_restart_script_ids,
+                    )
                 finally:
                     await self._cleanup_before_recovery()
                 if (
@@ -350,24 +362,52 @@ class AutoProxyTask(ScriptAutoProxyBase):
         if (
             not self.run_book
             and not self._cleanup_error
-            and self._failure_kind in {"stalled", "timeout"}
+            and self._failure_kind in {"stalled", "timeout", "attempt_timeout"}
             and self.script_config.get("Run", "TimeoutRecoveryEnabled")
+            and (not attempt_limit or time.monotonic() < deadline)
         ):
             self._recovery_used = True
             self._first_failure = self.cur_user_log.status
-            logger.warning(
-                f"首轮失败（{self._first_failure}），清理完成，开始唯一一次 30 分钟补跑"
-            )
-            self._phase_deadline = time.monotonic() + RECOVERY_SECONDS
+            logger.warning(f"常规尝试失败（{self._first_failure}），清理完成，开始唯一一次补跑")
+            recovery_deadline = time.monotonic() + RECOVERY_SECONDS
+            hard_limit_first = attempt_limit and deadline <= recovery_deadline
             try:
-                async with asyncio.timeout_at(self._phase_deadline):
-                    await self._run_attempt(use_restart=True)
-            except TimeoutError:
-                self._set_result("补跑超过 30 分钟", kind="timeout")
+                await self._run_timed_attempt(
+                    deadline if hard_limit_first else recovery_deadline,
+                    attempt_limit=attempt_limit,
+                    use_restart=True,
+                    deadline_message="任务总时限已耗尽" if hard_limit_first else "补跑超过 30 分钟",
+                )
             finally:
                 await self._cleanup_before_recovery()
             self._recovery_result = "补跑成功" if self.run_book else "补跑失败"
         self._finished = True
+
+    async def _run_timed_attempt(
+        self,
+        deadline: float,
+        *,
+        attempt_limit: float,
+        use_restart: bool,
+        deadline_message: str = "任务总时限已耗尽",
+    ) -> None:
+        now = time.monotonic()
+        if now >= deadline:
+            self._set_result(deadline_message, kind="timeout")
+            return
+        attempt_deadline = now + attempt_limit
+        single_limit_first = attempt_limit > 0 and attempt_deadline < deadline
+        timer = asyncio.timeout_at(attempt_deadline if single_limit_first else deadline)
+        try:
+            async with timer:
+                await self._run_attempt(use_restart=use_restart)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            if single_limit_first:
+                self._set_result("单次运行时限已耗尽", kind="attempt_timeout")
+            else:
+                self._set_result(deadline_message, kind="timeout")
 
     async def _cleanup_before_recovery(self) -> None:
         try:
