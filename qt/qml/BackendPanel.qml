@@ -10,7 +10,7 @@ Item {
     property bool everReady: false
     readonly property string status: backend ? backend.status : ""
     readonly property bool isError: status === "error"
-    readonly property bool shown: !!backend && status !== "" && status !== "ready"
+    readonly property bool shown: !!backend && status !== "" && status !== "ready" && status !== "closing"
     readonly property bool blocking: !everReady
     property bool logsOpen: isError
 
@@ -20,6 +20,7 @@ Item {
     }
 
     visible: opacity > 0
+    enabled: shown
     opacity: shown ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: shown ? 300 : 200 } }
 

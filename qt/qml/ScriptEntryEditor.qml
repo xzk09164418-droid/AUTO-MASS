@@ -35,7 +35,7 @@ RhineDialog {
             if (!restart && !row.Name.trim()) {error="请填写进程名称";return}
         }
         if (restart && rows.length && rows.filter(r=>r.IsMain).length!==1) {error="请指定一个主体程序";return}
-        spec.v=rows; spec.dirty=true; done(); close()
+        done(rows); close()
     }
     ColumnLayout {
         anchors.fill: parent

@@ -21,10 +21,8 @@ function open(w, kind, op) {
                             w.message("运行中，配置已锁定")
                             return
                         }
-                        op.index.v = o.value
-                        op.index.dirty = true
                         w.leave()
-                        w.changed()
+                        w.archive.edit(op.index,o.value,true)
                     })
                 ])
             w.page(
@@ -88,11 +86,8 @@ function editRules(w, kind) {
                         w.message("运行中，配置已锁定")
                         return
                     }
-                    spec.v = JSON.stringify(list)
-                    spec.dirty = true
                     w.leave()
-                    w.changed()
-                    w.message("已应用，请保存脚本")
+                    w.archive.edit(spec,JSON.stringify(list),true)
                 }
             }
         )
@@ -436,23 +431,27 @@ function externalControl(w, kind) {
                     { 刷新: load }
                 )
             } else if (kind === "邮箱指令") {
-                const enabled = SD.tog(cfg.enabled),
-                    email = SD.inp(cfg.email),
-                    auth = Object.assign(SD.inp(""), { secret: true })
-                const caller = SD.inp(""),
-                    secret = Object.assign(SD.inp(""), { secret: true })
+                const target = {path:base+"settings",flat:true}
+                const enabled = Live.B(SD.tog(cfg.enabled),"enabled",null,target),
+                    email = Live.B(SD.inp(cfg.email),"email",null,target),
+                    auth = Live.B(Object.assign(SD.inp(""),{secret:true,skipEmpty:true,unknownSaved:true}),"authorizationCode",null,target)
+                const caller = Object.assign(SD.inp(""), {k:"callerId"}),
+                    secret = Object.assign(SD.inp(""), {k:"callerSecret",secret:true})
                 const settings = () => ({
                     enabled: enabled.v,
                     email: email.v.trim(),
                     authorizationCode: auth.v || null
                 })
                 const save = extra => w.request(base + "settings", Object.assign(settings(), extra), load)
-                const rows = cfg.callers.map(id => [
+                const callerRows = () => cfg.callers.map(id => [
                     id,
                     button("移除", () =>
                         w.ask("移除调用方", id, () => save({ callerId: id, removeCaller: true }))
                     )
                 ])
+                const table = SD.table("已授权", ["调用方", ""], callerRows(), [3, 1])
+                table.rowSet = () => cfg.callers.join("\n")
+                table.rowsFn = callerRows
                 w.page(
                     kind,
                     [
@@ -465,20 +464,54 @@ function externalControl(w, kind) {
                             ["标识", caller],
                             ["新密钥", secret]
                         ]),
-                        SD.table("已授权", ["调用方", ""], rows, [3, 1])
+                        table
                     ],
                     {
-                        保存邮箱: () => save({}),
+                        保存邮箱: () => w.host.save(),
                         保存调用方: () => {
                             if (!caller.v.trim() || secret.v.length < 32) {
                                 w.message("请输入调用方标识及至少 32 字符的新密钥")
                                 return
                             }
-                            save({ callerId: caller.v.trim(), callerSecret: secret.v })
+                            saveCaller(w.host.formSaves.generation)
                         },
                         测试邮箱: () => w.request(base + "mail-test", {}, v => w.message(v.message))
                     }
                 )
+                // 该接口同时接收邮箱和开关，用最近一次确认值补足本次没有编辑的字段。
+                const record = w.record
+                record.extraFields = []
+                function saveCaller(version) {
+                    const id = caller.v.trim()
+                    if (!id || secret.v.length < 32) return
+                    let field = record.extraFields.find(f => f.save.base.callerId === id)
+                    if (!field) {
+                        field = Live.B({c:"inp",v:"",unknownSaved:cfg.callers.includes(id)},"callerSecret",null,
+                            {path:target.path,flat:true,base:{callerId:id}})
+                        record.extraFields.push(field)
+                    }
+                    field.v = secret.v
+                    field.dirty = !Live.sameValue(field.v,field.saved) || !!field.lastWrite
+                    w.host.formSaves.submit(record,[field],version)
+                }
+                caller.complete = saveCaller
+                secret.complete = saveCaller
+                record.prepareWrite = request => {
+                    request.body = Object.assign({enabled:enabled.saved,email:email.saved},request.body)
+                    if (request.body.callerId && request.body.callerSecret === "") {
+                        delete request.body.callerSecret
+                        request.body.removeCaller = true
+                    }
+                }
+                record.afterSave = request => {
+                    const id = request.body.callerId
+                    if (!id) return
+                    if (request.body.removeCaller) cfg.callers = cfg.callers.filter(c => c !== id)
+                    else if (!cfg.callers.includes(id)) cfg.callers.push(id)
+                    if (w.record === record && caller.v.trim() === id && request.body.callerSecret === secret.v) {
+                        secret.v = ""
+                    }
+                }
             } else
                 w.request(base + "contract", null, c => {
                     w.request("/api/info/combox/script", {}, response => {
@@ -626,12 +659,13 @@ function webhooks(w, title, userId) {
     function edit(id, entry) {
         const info = entry.Info,
             data = entry.Data
-        const name = SD.inp(info.Name),
-            enabled = SD.tog(info.Enabled),
-            url = SD.inp(data.Url || "", true)
-        const method = SD.sel(["POST", "GET"], data.Method === "GET" ? 1 : 0)
-        const headers = multiline("请求头", data.Headers || "{}", false),
-            template = multiline("消息模板", data.Template, false)
+        const target = {path:base+"update",base:Object.assign({webhookId:id},scope)}
+        const field = (spec,key,values) => Live.B(spec,key,values,target)
+        const name = field(SD.inp(info.Name),"Info.Name"), enabled = field(SD.tog(info.Enabled),"Info.Enabled")
+        const url = field(SD.inp(data.Url || "", true),"Data.Url")
+        const method = field(SD.sel(["POST","GET"],data.Method === "GET" ? 1 : 0),"Data.Method",["POST","GET"])
+        const headers = field(multiline("请求头",data.Headers || "{}",false),"Data.Headers")
+        const template = field(multiline("消息模板",data.Template,false),"Data.Template")
         const payload = () => ({
             Info: { Name: name.v, Enabled: enabled.v },
             Data: { Url: url.v, Method: method.opts[method.v], Headers: headers.v, Template: template.v }
@@ -649,13 +683,14 @@ function webhooks(w, title, userId) {
                 template
             ],
             {
-                保存: () => write(base + "update", { webhookId: id, data: payload() }, () => load()),
+                保存: () => w.host.save(),
                 测试: () => write("/api/setting/webhook/test", { data: payload() }, r => w.message(r.message)),
                 删除: () =>
                     w.ask("删除 Webhook", name.v, () => write(base + "delete", { webhookId: id }, () => load()))
             },
             () => load()
         )
+        w.record.lockAll = account
     }
     load()
 }

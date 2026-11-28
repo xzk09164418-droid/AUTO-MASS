@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+import uuid
 from contextlib import suppress
 from pathlib import Path
 
@@ -13,6 +14,18 @@ from app.utils.logger import get_logger
 logger = get_logger("桌面执行环境")
 PARENT_PID_ENV = "AUTO_MAS_DESKTOP_PARENT_PID"
 PARENT_TIME_ENV = "AUTO_MAS_DESKTOP_PARENT_TIME"
+CLEAN_EXIT_ENV = "AUTO_MAS_DESKTOP_CLEAN_EXIT"
+
+
+def acknowledge_clean_exit() -> None:
+    """完整退出清理成功后通知本轮桥接，即使注销令包装器来不及写退出码。"""
+    marker = os.environ.get(CLEAN_EXIT_ENV)
+    if marker:
+        try:
+            Path(marker).touch()
+        except OSError:
+            # 包装器仍会正常上报退出码；记录失败不能让已清理的后端挂在端口上。
+            logger.exception("向主桌面报告正常退出失败")
 
 
 async def ensure_execution_session() -> None:
@@ -67,7 +80,13 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
 
     from app.core import Config
     from app.core.child_session import ChildSessionManager
-    from app.core.desktop_recovery import RESUME_ENV, DesktopRecovery, rebuild_or_reboot
+    from app.core.desktop_recovery import (
+        RESUME_ENV,
+        DesktopBackendClosed,
+        DesktopRecovery,
+        check_recovery_needed,
+        rebuild_or_reboot,
+    )
 
     # 桥接进程只加载全局设置，不启动定时器、不迁移脚本配置、不创建第二份任务队列。
     await Config.connect(Config.config_path / "Config.json")
@@ -126,6 +145,7 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
 
     process = None
     hotkeys = None
+    clean_exit = None
     try:
         hotkeys = asyncio.create_task(run_hotkey_relay(http_port))
         while True:
@@ -140,6 +160,8 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
                 control["phase"] = "resuming"
                 store.write("control.json", control)
             (store.root / "request.json").unlink(missing_ok=True)
+            clean_exit = store.root / f"closed-{uuid.uuid4().hex}"
+            env[CLEAN_EXIT_ENV] = str(clean_exit)
             process = await ChildSessionManager.launch_in_child_session(
                 sys.executable,
                 str(Path(__file__).resolve().parents[2] / "main.py"),
@@ -150,6 +172,7 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
             logger.info(f"主桌面监督任务后端，Session={session_id}，恢复={resuming}")
             failures = 0
             while True:
+                check_recovery_needed(clean_exit)
                 request = (store.root / "request.json").exists()
                 if process.returncode is not None and not request:
                     if process.returncode == 0 or not store.tasks():
@@ -171,6 +194,7 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
                 # 外部借用会主动断开画面，保留原会话时不触发故障恢复。
                 failures = 0 if healthy else failures + 1
                 if failures >= 3:
+                    check_recovery_needed(clean_exit)
                     store.write(
                         "request.json", {"reason": "主桌面检测到执行会话或宿主失联"}
                     )
@@ -181,35 +205,63 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
                 await asyncio.sleep(2)
             # 后端检测到 request 后冻结检查点并停任务；即使它已失联也由主桌面继续监督。
             await asyncio.sleep(2)
-            replacement = await rebuild_or_reboot(ChildSessionManager, store)
-            while replacement is None:
+            while True:
+                check_recovery_needed(clean_exit)
+                replacement = await rebuild_or_reboot(
+                    ChildSessionManager, store, clean_exit=clean_exit
+                )
+                check_recovery_needed(clean_exit)
+                if replacement is not None:
+                    break
                 # 不清理宿主或再次弹倒计时，等待明确的人工恢复命令。
                 while store.control()["phase"] in {"paused", "reboot"}:
                     await asyncio.sleep(2)
-                replacement = await rebuild_or_reboot(ChildSessionManager, store)
-            if replacement is None:
-                raise RuntimeError("恢复后未获得有效子会话")
+                    check_recovery_needed(clean_exit)
             # 注销后包装器无法再更新退出文件，不等待旧文件变成 exited。
             process.state_file.with_name(f"job_{process.job_id}.env.json").unlink(
                 missing_ok=True
             )
             process = None
             session_id = replacement
+    except DesktopBackendClosed:
+        # 显式退出和故障恢复相撞时，结束本轮恢复；保留人工暂停与防重复重启标记。
+        request = store.root / "request.json"
+        control = store.control()
+        if control["phase"] != "paused" and (
+            request.exists() or control["phase"] in {"recovering", "resuming", "reboot"}
+        ):
+            store.write("tasks.json", {"tasks": {}})
+            if control["phase"] != "idle":
+                store.write("control.json", {**control, "phase": "idle"})
+        request.unlink(missing_ok=True)
+        return 0
     finally:
         if hotkeys is not None:
             hotkeys.cancel()
             with suppress(asyncio.CancelledError):
                 await hotkeys
         if process is not None:
-            if process.returncode is None:
+            if clean_exit is not None and clean_exit.exists():
+                # 后端已经清理完毕，让它自行结束。会话已注销时包装器的状态文件可能永远停在 running。
+                pid = process.pid
+                if process.returncode is None and pid is not None:
+                    with suppress(psutil.Error):
+                        await asyncio.to_thread(psutil.Process(pid).wait, timeout=15)
+            elif process.returncode is None:
                 process.terminate()
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(process.wait(), timeout=15)
             process.state_file.with_name(f"job_{process.job_id}.env.json").unlink(
                 missing_ok=True
             )
+        if clean_exit is not None:
+            try:
+                clean_exit.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("无法移除本轮桌面退出标记")
         # 只回收本桥接创建的宿主，不关闭已在运行的共享宿主。
-        if ChildSessionManager._host_process is not None:
+        host = ChildSessionManager._host_process
+        if host is not None and host.returncode is None:
             await ChildSessionManager.stop()
 
 

@@ -66,10 +66,9 @@ FocusScope {
 
     onActiveChanged: if (active) introAnim.restart()
 
-    SequentialAnimation {
+    NumberAnimation {
         id: introAnim
-        NumberAnimation { target: hub; property: "intro"; from: 0; to: 1; duration: hub.introMs; easing.type: Easing.Linear }
-        ScriptAction { script: { hub.current = hub.centerIndex; if (!hub.paused) hub.focusCurrent() } }   // 已进入二级界面时不抢焦点
+        target: hub; property: "intro"; from: 0; to: 1; duration: hub.introMs
     }
 
     Keys.onPressed: event => {
@@ -263,7 +262,8 @@ FocusScope {
             px: -hub.mx * dp + Math.sin(hub.clock / 2.6 + index) * dp * 0.15 * hub.floatAmp
             py: -hub.my * dp + Math.cos(hub.clock / 3.1 + index * 1.7) * dp * 0.15 * hub.floatAmp
             intro: hub.tileIntro(index)
-            visible: hub.chrome > 0 && hub.hiddenIndex !== index
+            visible: !hub.sectioned || hub.chrome > 0
+            inFlight: hub.hiddenIndex === index
             current: hub.current === index
             dimmed: true
             onHovered: hub.current = index

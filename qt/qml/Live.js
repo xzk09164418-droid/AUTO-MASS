@@ -9,7 +9,7 @@
 var DAYNAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 var POWER_EN = ["NoAction", "KillSelf", "RestartSelf", "Sleep", "Hibernate", "Logoff", "Shutdown", "ShutdownForce", "Reboot"]
 
-function B(spec, key, en, save) { spec.key = key; if (en) spec.enum = en; if (save) spec.save = save; return spec }
+function B(spec, key, en, save) { spec.key = key; spec.saved = spec.v; if (en) spec.enum = en; if (save) spec.save = save; return spec }
 function idx(list, v) { var i = list.indexOf(v); return i < 0 ? 0 : i }
 function mask(days) { return DAYNAMES.map(function (d) { return days && days.indexOf(d) >= 0 ? "1" : "0" }).join("") }
 var OK = SD.OK, RUN = SD.RUN, WAIT = SD.WAIT, ERR = SD.ERR
@@ -38,30 +38,44 @@ function eachSpec(item, fn) {
         page.blocks.forEach(function (b) {
             if (b.t === "kv") b.rows.forEach(function (r) { visit(r[1], page) })
             else if (b.t === "table") b.rows.forEach(function (r) { r.forEach(function (c) { visit(c, page) }) })
+            else if (b.t === "multiline" && b.key) fn(b, page)
         })
     })
+    for (const field of item.extraFields || []) fn(field,item)
 }
 // 改动 → [{path, body}]：同一目标的字段合并成一个请求，data 只含改过的字段
-function collect(item) {
+function collect(item, fields, undo) {
     var groups = {}, order = []
     eachSpec(item, function (spec, page) {
-        if (!spec.dirty || !spec.key) return
-        if (spec.skipEmpty && spec.v === "") return        // 留空表示不修改（如已设置的密码）
+        if (!spec.dirty || !spec.key || spec.invalid || (fields && !fields.includes(spec))) return
+        if (spec.lastWrite && sameValue(spec.lastWrite.raw, spec.v)) return
+        if (!undo && spec.skipEmpty && spec.v === "") return
         var target = spec.save || page.save
         if (!target) return
         var id = JSON.stringify(target)
-        if (!groups[id]) { groups[id] = { path: target.path, body: JSON.parse(JSON.stringify(target.base || {})), data: {} }; order.push(id) }
-        setPath(groups[id].data, spec.key, valueOf(spec))
+        if (!groups[id]) { groups[id] = { target:target, path:target.path, body:Object.assign({},target.base), fields:[] }; order.push(id) }
+        const group = groups[id]
+        const ticket = {raw:spec.v}
+        const wire = undo && spec.restoreWire !== undefined ? spec.restoreWire : valueOf(spec)
+        delete spec.restoreWire
+        const field = {spec:spec, raw:spec.v, ticket:ticket, wire:wire}
+        group.fields.push(field)
+        spec.lastWrite = ticket
+        if (target.flat) setPath(group.body, spec.key, wire)
+        else {
+            if (!group.body.data) group.body.data = {}
+            setPath(group.body.data, spec.key, wire)
+        }
     })
-    return order.map(function (id) { var g = groups[id]; g.body.data = g.data; return { path: g.path, body: g.body } })
+    return order.map(id => groups[id])
 }
+function sameValue(a,b) { return a === b || (Array.isArray(a) && Array.isArray(b) && JSON.stringify(a) === JSON.stringify(b)) }
 function fieldValue(item,key) {
     var result = null
     eachSpec(item, function(spec) { if (spec.key === key) result=valueOf(spec) })
     return result
 }
 function dirtyCount(item) { var n = 0; eachSpec(item, function (s) { if (s.dirty && s.key) n++ }); return n }
-function clearDirty(item) { eachSpec(item, function (s) { s.dirty = false }) }
 // 读取某个 k 标记的控件当前值（快速启动等操作用）
 function pick(item, k) { var r = null; eachSpec(item, function (s) { if (s.k === k && r === null) r = valueOf(s) }); return r }
 
@@ -354,7 +368,7 @@ function emulatorRecord(uid, info) {
     const save = {path:"/api/emulator/update", base:{emulatorId:uid}}
     let shortcuts = []
     try { shortcuts = JSON.parse(info.BossKey || "[]") } catch (e) {}
-    const boss = B(Object.assign(SD.inp(shortcuts[0] || ""),{bossKey:true}),"Info.BossKey")
+    const boss = B(Object.assign(SD.inp(shortcuts[0] || ""),{bossKey:true,savedWire:info.BossKey || "[]"}),"Info.BossKey")
     const bossRec = SD.mini(["录制"]); bossRec.ops = [{ captureHotkey: boss, boss: true }]
     const rows = [
         ["模拟器名称", B(SD.inp(info.Name), "Info.Name")],
@@ -409,7 +423,7 @@ function settings(g, version, qq) {
     var qqOn = B(SD.tog(N.IfOpenClawQQ), "Notify.IfOpenClawQQ")
     if (!(qq && qq.connected) && !N.IfOpenClawQQ) qqOn.off = true
     return [
-        { name: "启动与界面", en: "START · UI", live: true, api: api, save: save, blocks: [SD.kv("启动与界面", [["开机自启", B(SD.tog(g.Start.IfSelfStart), "Start.IfSelfStart"), "Start.IfSelfStart"], ["启动后最小化", B(SD.tog(g.Start.IfMinimizeDirectly), "Start.IfMinimizeDirectly"), "Start.IfMinimizeDirectly"], ["关闭窗口", "隐藏到托盘，后端继续运行"], ["隐藏关闭按钮", B(SD.tog(g.UI.IfHideCloseButton), "UI.IfHideCloseButton"), "UI.IfHideCloseButton"], ["主题", SD.segk(["跟随系统", "浅色", "深色"], 0, "theme"), "客户端设置"], ["动态效果", SD.segk(["减少", "标准", "增强"], 1, "motion"), "客户端设置"]])], actions: ["保存"] },
+        { name: "启动与界面", en: "START · UI", live: true, api: api, save: save, blocks: [SD.kv("启动与界面", [["开机自启", B(SD.tog(g.Start.IfSelfStart), "Start.IfSelfStart"), "Start.IfSelfStart"], ["启动后最小化", B(SD.tog(g.Start.IfMinimizeDirectly), "Start.IfMinimizeDirectly"), "Start.IfMinimizeDirectly"], ["关闭窗口", "退出前端，托盘和后端继续运行"], ["隐藏关闭按钮", B(SD.tog(g.UI.IfHideCloseButton), "UI.IfHideCloseButton"), "UI.IfHideCloseButton"], ["主题", B(SD.segk(["跟随系统", "浅色", "深色"], 0, "theme"),"theme",["system","light","dark"],{local:"appearance"}), "客户端设置"], ["动态效果", B(SD.segk(["减少", "标准", "增强"], 1, "motion"),"motion",["reduced","standard","enhanced"],{local:"appearance"}), "客户端设置"]])], actions: ["保存"] },
         { name: "功能", en: "FUNCTION", live: true, api: api, save: save, blocks: [
             SD.kv("运行", [["历史记录保留", B(SD.sel(["7 天", "15 天", "30 天", "60 天", "90 天", "180 天", "365 天", "永久"], idx(keep, F.HistoryRetentionTime)), "Function.HistoryRetentionTime", keep), "Function.HistoryRetentionTime"], ["运行时允许睡眠", B(SD.tog(F.IfAllowSleep), "Function.IfAllowSleep"), "Function.IfAllowSleep"], ["静默模式", B(SD.tog(F.IfSilence), "Function.IfSilence"), "Function.IfSilence"], ["屏蔽模拟器广告", B(SD.tog(F.IfBlockAd), "Function.IfBlockAd"), "Function.IfBlockAd"], ["哔哩哔哩协议弹窗", B(SD.tog(F.IfAgreeBilibili), "Function.IfAgreeBilibili"), "Function.IfAgreeBilibili"]]),
             SD.kv("语音", [["语音提示", voiceOn, "Voice.Enabled"], ["语音风格", W(B(SD.seg(["简洁", "聒噪"], idx(["simple", "noisy"], g.Voice.Type)), "Voice.Type", ["simple", "noisy"]), voiceOn), "Voice.Type · 开启语音提示后可选"]])
@@ -426,7 +440,7 @@ function settings(g, version, qq) {
         { name: "更新", en: "UPDATE", live: true, api: api, save: save, blocks: [SD.kv("更新", [["当前版本", version || "—"], ["自动更新", B(SD.tog(U.IfAutoUpdate), "Update.IfAutoUpdate"), "Update.IfAutoUpdate"], ["暂停更新至", B(SD.inp(U.PauseUntil, true), "Update.PauseUntil"), "Update.PauseUntil · 年-月-日，留空为不暂停"], ["更新源", source, "Update.Source"], ["Mirror 酱 CDK", W(secret(U.MirrorChyanCDK, "Update.MirrorChyanCDK"), source, is("MirrorChyan")), "Update.MirrorChyanCDK · 更新源选 Mirror 酱时可填"], ["更新渠道", B(SD.seg(["稳定版", "公测版"], idx(["stable", "beta"], U.Channel)), "Update.Channel", ["stable", "beta"]), "Update.Channel"], ["GitHub 加速", B(SD.seg(["自动", "关闭"], idx(["Auto", "Off"], U.GitHubMirror)), "Update.GitHubMirror", ["Auto", "Off"]), "Update.GitHubMirror"], ["代理地址", B(SD.inp(U.ProxyAddress, true), "Update.ProxyAddress"), "Update.ProxyAddress"]])], actions: ["保存"] },
         { name: "失败回放", en: "REPLAY · OBS", live: true, api: api, save: save, blocks: [
             SD.kv("失败回放", [["启用失败回放", replayOn, "Replay.Enabled"], ["OBS 端口", W(B(SD.num(R.Port), "Replay.Port"), replayOn), "Replay.Port"], ["最多保留", W(B(SD.num(R.MaxReplayCount, "段"), "Replay.MaxReplayCount"), replayOn), "Replay.MaxReplayCount"],
-                ["OBS 密码", W(B(Object.assign(SD.inp(""), { secret: true, skipEmpty: true }), "Replay.Password"), replayOn), "Replay.Password · " + (R.PasswordConfigured ? "已设置，留空不修改" : "未设置")]])
+                ["OBS 密码", W(B(Object.assign(SD.inp(""), { secret: true, skipEmpty: true, unknownSaved: !!R.PasswordConfigured }), "Replay.Password"), replayOn), "Replay.Password · " + (R.PasswordConfigured ? "已设置，留空不修改" : "未设置")]])
         ], ops: { "检查连接": { saveFirst: true, path: "/api/setting/obs/check", body: {}, show: true, done: "OBS 连接正常", when: function () { return !!valueOf(replayOn) } },
                   "试存回放": { path: "/api/setting/obs/save", body: {}, show: true, done: "回放已保存", when: function () { return !!valueOf(replayOn) } },
                   "清空密码": { confirm: "清空后将按无密码连接 OBS。", path: "/api/setting/update", body: { data: { Replay: { Password: "" } } }, reload: true, done: "OBS 密码已清空", off: !R.PasswordConfigured, when: function () { return !!valueOf(replayOn) } } },
@@ -556,9 +570,9 @@ function local(g, port, vd, nav, ports) {
         ], ops: { "保存并重新加载": { saveFirst: true, path: "/api/dispatch/hotkey/reload", body: {}, done: "热键已重新加载" } }, actions: ["保存并重新加载"] },
         // 后端端口保存到 config/HostInstance.json，下次启动时生效。
         { name: "连接端口", en: "HOST", live: true, api: "config/HostInstance.json", blocks: [SD.kv("连接", [
-            ["后端端口", Object.assign(SD.num(ports && ports.backendPort || port), { min: 1024, max: 65535, k: "backendPort" })],
+            ["后端端口", B(Object.assign(SD.num(ports && ports.backendPort || port), { min: 1024, max: 65535, k: "backendPort" }), "backendPort", null, {local:"port"})],
             ["当前连接", [SD.tag("已连接", "ok"), "127.0.0.1:" + port]]])],
-          ops: { "保存端口": { savePorts: true } }, actions: ["保存端口"] }
+          actions: ["保存端口"] }
     ]
 }
 

@@ -102,30 +102,25 @@ Item {
             })
         })
     }
-    function save(entry) {
-        const wait=Live.fieldValue(entry,"Info.MaxWaitTime")
-        if (!Number.isInteger(wait) || wait<10 || wait>9999) {message("最大等待时间应为 10 至 9999 秒");return}
-        const name = Live.fieldValue(entry,"Info.Name") || "未命名模拟器"
-        const type = Live.fieldValue(entry,"Info.Type")
-        function refreshTitle() {
-            store(records.map(e => {
-                if (e.uid !== entry.uid) return e
-                const config = e.tabs[0]
-                const blocks = [config.blocks[0]]
-                if (type !== "emulator2") blocks.push(e.deviceTable)
-                return Object.assign({}, e, {name:name, en:Live.emulatorCaption(type),
-                    deviceType:type, tabs:[Object.assign({}, config, {blocks:blocks, actions:type === "emulator2" ? ["路径与实例","搜索","添加","删除","保存"] : ["搜索","添加","删除","保存"]})]})
-            }))
-        }
-        if (online) host.save(refreshTitle)
-        else {Live.clearDirty(entry);refreshTitle();message("已保存预览配置")}
+    function saved(entry, info) {
+        if (info.Name === undefined && info.Type === undefined) return
+        store(records.map(e => {
+            if (e.uid !== entry.uid) return e
+            const type = info.Type ?? e.deviceType
+            if (type === e.deviceType) return Object.assign({},e,{name:info.Name ?? e.name})
+            const config = e.tabs[0]
+            const blocks = [config.blocks[0]]
+            if (type !== "emulator2") blocks.push(e.deviceTable)
+            return Object.assign({},e,{name:info.Name ?? e.name,en:Live.emulatorCaption(type),deviceType:type,
+                tabs:[Object.assign({},config,{blocks:blocks, actions:type === "emulator2" ? ["路径与实例","搜索","添加","删除","保存"] : ["搜索","添加","删除","保存"]})]})
+        }))
     }
     function act(action,entry) {
         if (!canAct(action,entry)) return
         if (action==="搜索") search()
         else if (action==="添加") add(null)
         else if (action==="删除") remove(entry)
-        else if (action==="保存") save(entry)
+        else if (action==="保存") host.save()
         else if (entry && entry.live) host.liveAction(action)
     }
 

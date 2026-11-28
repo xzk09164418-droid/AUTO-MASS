@@ -131,7 +131,7 @@ class BackendSupervisor(QObject):
         self._process: subprocess.Popen | None = None
         self._log_path = ROOT_DIR / "debug" / "qt-backend-launcher.log"
         self._log_position = 0
-        self._probe_pending = False
+        self._probe_reply: QNetworkReply | None = None
         self._ever_ready = False
         self._replaced = False
         self._socket = BackendEvents(self)
@@ -192,9 +192,26 @@ class BackendSupervisor(QObject):
 
     @Slot()
     def retry(self) -> None:
+        if self._stopping:
+            return
         self._logs.clear()
         self.logsChanged.emit()
         self.start()
+
+    def begin_close(self) -> None:
+        """暂停自动探测及重连，现有连接仍可接收清理事件。"""
+        self._stopping = True
+        self._poll.stop()
+        if self._probe_reply is not None:
+            self._probe_reply.abort()
+        self._set_status("closing", "")
+
+    def cancel_close(self) -> None:
+        if self._status == "closing":
+            self._stopping = False
+            self._set_status("probing", "")
+            self._poll.start()
+            self._probe()
 
     @Slot()
     def shutdown(self) -> None:
@@ -355,12 +372,15 @@ class BackendSupervisor(QObject):
             }
         )
         target = ROOT_DIR / "config" / "HostInstance.json"
-        target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(f".{QCoreApplication.applicationPid()}.tmp")
-        temporary.write_text(
-            json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary.replace(target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(
+                json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            temporary.replace(target)
+        except OSError as error:
+            return str(error)
         return ""
 
     @Slot("QJSValue")
@@ -401,17 +421,16 @@ class BackendSupervisor(QObject):
         reply.finished.connect(done)
 
     def _probe(self, first: bool = False) -> None:
-        self._read_process()
-        if self._stopping or self._probe_pending:
+        if self._stopping or self._probe_reply is not None:
             return
-        self._probe_pending = True
+        self._read_process()
         request = QNetworkRequest(QUrl(f"http://127.0.0.1:{self._port}{HEALTH_PATH}"))
         request.setTransferTimeout(2000)
-        reply = self._network.get(request)
+        reply = self._probe_reply = self._network.get(request)
         reply.finished.connect(lambda: self._on_health(reply, first))
 
     def _on_health(self, reply: QNetworkReply, first: bool) -> None:
-        self._probe_pending = False
+        self._probe_reply = None
         reply.deleteLater()
         if self._stopping:
             return
@@ -545,6 +564,8 @@ class BackendSupervisor(QObject):
                 )
 
         def launch(task_id):
+            if self._stopping:
+                return
             self.call(
                 "/api/dispatch/start", {"taskId": task_id, "mode": "AutoProxy"}, result
             )

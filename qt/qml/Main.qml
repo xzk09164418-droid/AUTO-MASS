@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Window
+import QtCore as Core
 import "."
 
 // 外壳：1920×1080 参考舞台按窗口等比缩放；启动动画 → 部门索引 → 二级界面。
@@ -13,8 +14,12 @@ Window {
     property bool backendEnabled: true
     property int initialSection: 0
     property int returnAfter: 0             // 自检：进入二级界面 N 毫秒后自动返回
-    property string themeMode: "system"
+    property string themeMode: ""
+    Core.Settings { id: appearance; category: "Appearance"; property string theme: "system" }
+    function setTheme(mode) { Theme.mode = mode; appearance.theme = mode }
     readonly property bool trayDark: Theme.dark
+    readonly property string currentTheme: Theme.mode
+    readonly property string currentMotion: Theme.motion
     property string motionMode: "standard"
     property var enhanced: null             // EnhancedComponent：3D 增强组件（可选安装）
     property real simulateLoad: 0           // >0：按真实阶段模拟一次耗时 N 秒的后端启动
@@ -37,10 +42,14 @@ Window {
     }
 
     property var uiOptions: ({})
+    signal frontendReleaseFinished(int token, bool ok)
+    function prepareFrontendRelease(token) {
+        sections.prepareRelease(ok => frontendReleaseFinished(token,ok))
+    }
     flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowMinMaxButtonsHint
         | (uiOptions.IfHideCloseButton ? Qt.CustomizeWindowHint : Qt.WindowCloseButtonHint)
     onClosing: event => {
-        if (client) { event.accepted = false; client.close_window() }
+        if (client) { event.accepted = false; client.release_frontend() }
     }
 
     width: 1600
@@ -87,7 +96,7 @@ Window {
     }
 
     Component.onCompleted: {
-        Theme.mode = themeMode
+        Theme.mode = themeMode || appearance.theme
         Theme.enhancedAvailable = !!enhanced && enhanced.installed
         Theme.motion = motionMode === "enhanced" && !Theme.enhancedAvailable ? "standard" : motionMode
         Theme.motionHandled = true
@@ -108,7 +117,7 @@ Window {
                 if (returnAfter > 0) returnTimer.start()
             })
         else if (!ownership.visible)
-            hub.forceActiveFocus()
+            hub.focusCurrent()
     }
 
     Item {
@@ -120,7 +129,6 @@ Window {
         clip: true
 
         Item {
-        id: scene
         anchors.fill: parent
         DepartmentHub {
             id: hub
@@ -128,8 +136,9 @@ Window {
             anchors.fill: parent
             focus: true
             active: root.booted
-            paused: sections.busy
-            sectioned: sections.busy && !sections.returning
+            paused: sections.opened
+            enabled: active && !sections.opened
+            sectioned: sections.opened
             backendStatus: root.source ? root.source.status : ""
             onOpenRequested: (i, r) => sections.open(i, r, hub.tileItem(i))
         }
@@ -157,7 +166,7 @@ Window {
                     loadedOnce = true
                     if (root.enhanced) root.enhanced.markLoaded()
                     item.viewportScale = Qt.binding(() => stage.scale)
-                    item.enabled = Qt.binding(() => arrayHost.showing)
+                    item.enabled = Qt.binding(() => arrayHost.showing && sections.opened)
                     // 只在显示时逐帧推进；预渲染与停靠期间画面静止，不占用 CPU
                     item.active = Qt.binding(() => arrayHost.showing)
                     if (!arrayHost.showing) { warmup.restart(); item.prime() }
@@ -176,16 +185,14 @@ Window {
             onlineHome: root.backendEnabled
             api: root.backendEnabled && root.backend && root.backend.status === "ready" ? uiApi : null
             onUiSettings: patch => root.uiOptions = Object.assign({},root.uiOptions,patch)
-            onClosed: hub.focusCurrent()
         }
         }
 
-        // ── 动态效果挡位切换（标准 ↔ 增强）：定格当前画面 → 切换 → 等新画面就绪 → 斜线扫过、定格模糊退去 ──
+        // 挡位立即切换，扫线与实际界面并行绘制。
         MotionShift {
             id: motionShift
             anchors.fill: parent
             z: 50
-            sceneItem: scene
             sectionView: sections
         }
 

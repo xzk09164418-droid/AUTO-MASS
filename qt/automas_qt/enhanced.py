@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -131,19 +132,26 @@ def saved_motion() -> str:
     return motion if motion in MOTIONS else "standard"
 
 
-def save_motion(motion: str) -> None:
+def save_motion(motion: str) -> str:
     try:
-        data = json.loads(CLIENT_CONFIG.read_text(encoding="utf-8")) if CLIENT_CONFIG.exists() else {}
+        data = (
+            json.loads(CLIENT_CONFIG.read_text(encoding="utf-8"))
+            if CLIENT_CONFIG.exists()
+            else {}
+        )
         if not isinstance(data, dict):
             data = {}
     except (OSError, ValueError):
         data = {}
+    previous = data.get("motion")
     data["motion"] = motion
-    try:
-        CLIENT_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CLIENT_CONFIG.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    CLIENT_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CLIENT_CONFIG.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    temporary.replace(CLIENT_CONFIG)
+    return previous if previous in MOTIONS else "standard"
 
 
 class EnhancedComponent(QObject):
@@ -209,13 +217,27 @@ class EnhancedComponent(QObject):
             return
         self._run(["install", "--disable-pip-version-check", "--no-deps", f"{PACKAGE}=={_version()}"], "installing", "正在下载")
 
-    @Slot(str)
-    def choose(self, motion: str) -> None:
+    @Slot(str, result=str)
+    def choose(self, motion: str) -> str:
         """用户切换动态效果挡位：记住选择；离开增强挡位只标记删除，回到增强挡位则取消标记。"""
 
         if motion not in MOTIONS:
-            return
-        save_motion(motion)
+            return "未知动态效果挡位"
+        try:
+            previous = save_motion(motion)
+        except OSError as error:
+            return str(error)
+        try:
+            self._update_removal_marker(motion)
+        except OSError as error:
+            try:
+                save_motion(previous)
+            except OSError as rollback_error:
+                return f"{error}，恢复原挡位失败：{rollback_error}"
+            return str(error)
+        return ""
+
+    def _update_removal_marker(self, motion: str) -> None:
         if motion == "enhanced":
             if self._state == "pending-remove":
                 REMOVE_MARKER.unlink(missing_ok=True)

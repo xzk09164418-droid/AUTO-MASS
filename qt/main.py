@@ -44,7 +44,7 @@ from automas_qt.enhanced import (  # noqa: E402
     preload_libraries_async,
     saved_motion,
 )
-from automas_qt.exeicon import ExeIconProvider  # noqa: E402
+from automas_qt.exeicon import ExeIconCache  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -67,9 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--section", type=int, default=0, help="启动后直接进入第 N 个一级界面"
     )
-    parser.add_argument(
-        "--theme", choices=["system", "light", "dark"], default="system"
-    )
+    parser.add_argument("--theme", choices=["system", "light", "dark"])
     parser.add_argument(
         "--motion",
         choices=["reduced", "standard", "enhanced"],
@@ -236,12 +234,15 @@ def main() -> int:
     client = ClientController(backend, app) if live and not args.capture else None
     app.setQuitOnLastWindowClosed(client is None)
     engines = []
+    frontend_theme = args.theme or ""
+    frontend_motion = motion
 
     def show_frontend() -> None:
         if engines:
             return
         engine = QQmlApplicationEngine()
-        engine.addImageProvider("exeicon", ExeIconProvider())
+        icons = ExeIconCache(engine)
+        app.aboutToQuit.connect(icons.close)
         engine.warnings.connect(
             lambda warnings: [
                 print(w.toString(), file=sys.stderr, flush=True) for w in warnings
@@ -249,8 +250,9 @@ def main() -> int:
         )
         engine.rootContext().setContextProperty("fileLocations", locations)
         engine.rootContext().setContextProperty("activityFeed", feeds)
+        engine.rootContext().setContextProperty("exeIcons", icons)
         # Python 包装器也保留到引擎销毁，避免上下文对象被提前回收。
-        engine._services = (locations, feeds)
+        engine._services = (locations, feeds, icons)
         engine.setInitialProperties(
             {
                 "backend": backend,
@@ -260,8 +262,8 @@ def main() -> int:
                 "simulateLoad": args.simulate_load,
                 "initialSection": args.section,
                 "returnAfter": args.return_after,
-                "themeMode": args.theme,
-                "motionMode": motion,
+                "themeMode": frontend_theme,
+                "motionMode": frontend_motion,
                 "enhanced": enhanced,
             }
         )
@@ -276,10 +278,13 @@ def main() -> int:
             engine.rootObjects()[0].resize(w, h)
 
     def release_frontend() -> None:
+        nonlocal frontend_theme, frontend_motion
         if client:
             client.set_window(None)
         for engine in engines:
             for window in engine.rootObjects():
+                frontend_theme = window.property("currentTheme")
+                frontend_motion = window.property("currentMotion")
                 window.hide()
             engine.deleteLater()
         engines.clear()

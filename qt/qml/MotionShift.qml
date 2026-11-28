@@ -1,126 +1,41 @@
 import QtQuick
-import QtQuick.Effects
 import "."
 
-// 动态效果挡位切换过渡（标准 ↔ 增强）：
-// 1. 定格当前画面（ShaderEffectSource 抓一帧），定格逐渐模糊并压上挡位铭牌；
-// 2. 定格挡住画面时切换挡位，等新画面就绪（增强挡位要等 3D 阵列加载完）；
-// 3. 一道斜线自左向右扫过，线后露出新画面，定格随之退去。
-// 减少挡位、或不在二级界面时直接切换，不播放过渡。
+// 挡位立即生效；扫线与铭牌叠在实时画面上，可以被下一次导航或挡位选择打断。
 Item {
     id: shift
-    required property Item sceneItem
     required property var sectionView
     property string next: ""
-    property string queued: ""
-    property int phase: 0          // 0 空闲 · 1 抓帧 · 2 遮挡 / 等待 · 3 揭开
-    property real veil: 0          // 定格的模糊与铭牌
-    property real wipe: 0          // 斜线位置 0 → 1
-    property int waited: 0
+    property real wipe: 0
     readonly property bool toEnhanced: next === "enhanced"
-    visible: phase > 0
+    visible: sweep.running
+    enabled: false
 
     function run(m) {
         if (m === Theme.motion) return
-        if (phase > 0) { queued = m; return }
         const visibleChange = sectionView.opened && (m === "enhanced" || Theme.motion === "enhanced") && m !== "reduced"
-        if (!visibleChange) { Theme.motion = m; return }
-        next = m; queued = ""
-        veil = 0; wipe = 0; waited = 0
-        phase = 1
-        freeze.scheduleUpdate()
-    }
-    function finish() {
-        phase = 0; veil = 0; wipe = 0
-        if (queued && queued !== Theme.motion) { const m = queued; queued = ""; run(m) }
+        const start = sweep.running ? wipe : 0
+        sweep.stop()
+        next = m
+        Theme.motion = m
+        if (visibleChange) {
+            fade.stop(); opacity = 1
+            sweep.from = start
+            sweep.duration = Math.max(160,900 * (1 - start))
+            sweep.start()
+        }
     }
 
-    ShaderEffectSource {
-        id: freeze
-        sourceItem: shift.sceneItem
-        live: false
-        hideSource: false
-        visible: false
-        width: shift.width; height: shift.height
-        onScheduledUpdateCompleted: if (shift.phase === 1) { shift.phase = 2; coverAnim.restart() }
-    }
-
-    SequentialAnimation {
-        id: coverAnim
-        NumberAnimation { target: shift; property: "veil"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic }
-        ScriptAction { script: { Theme.motion = shift.next; waitReady.restart() } }
-    }
-    // 增强：等阵列加载并飞入一段；标准：等录像带串展开。最长 10 秒后无条件揭开
-    Timer {
-        id: waitReady
-        interval: 60; repeat: true
-        onTriggered: {
-            shift.waited += interval
-            const ready = shift.toEnhanced ? !!shift.sectionView.arrayItem : true
-            if ((ready && shift.waited >= (shift.toEnhanced ? 520 : 300)) || shift.waited > 10000) {
-                stop(); shift.phase = 3; revealAnim.restart()
-            }
-        }
-    }
-    SequentialAnimation {
-        id: revealAnim
-        // 揭开时定格的模糊、色罩与整体不透明度同步退去，新旧画面在羽化带里逐渐过渡，不出现明暗跳变
-        ParallelAnimation {
-            NumberAnimation { target: shift; property: "wipe"; from: 0; to: 1; duration: 1200; easing.type: Easing.InOutSine }
-            NumberAnimation { target: shift; property: "veil"; from: 1; to: 0; duration: 1200; easing.type: Easing.InOutSine }
-        }
-        ScriptAction { script: shift.finish() }
-    }
-
-    // 定格层：模糊 + 纸色薄罩，按斜线遮罩只保留线右侧
-    Item {
-        id: frozen
-        anchors.fill: parent
-        visible: false
-        layer.enabled: shift.phase > 0
-        MultiEffect {
-            anchors.fill: parent
-            source: freeze
-            blurEnabled: true
-            blur: 0.55 * shift.veil
-            blurMax: 40
-            autoPaddingEnabled: false
-        }
-        Rectangle { anchors.fill: parent; color: Theme.bg; opacity: 0.38 * shift.veil }
-    }
-    // 羽化带宽度：斜线后方这一段由透明渐到不透明，新画面逐渐透出
-    readonly property real feather: 560
-    readonly property real edge: -0.2 * width - feather + wipe * (1.4 * width + feather)     // 羽化带起点（斜线中点）的横坐标
-    Item {
-        id: wipeMask
-        anchors.fill: parent
-        visible: false
-        layer.enabled: shift.phase > 0
-        Rectangle {
-            x: shift.edge; y: -shift.height
-            width: shift.width * 3; height: shift.height * 3
-            rotation: 14; transformOrigin: Item.Left
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0; color: "transparent" }
-                GradientStop { position: shift.feather / (shift.width * 3); color: "black" }
-                GradientStop { position: 1; color: "black" }
-            }
-        }
-    }
-    MultiEffect {
-        anchors.fill: parent
-        source: frozen
-        opacity: 1 - shift.wipe * shift.wipe
-        maskEnabled: true
-        maskSource: wipeMask
-        maskThresholdMin: 0
-        maskSpreadAtMin: 1
+    NumberAnimation { id: sweep; target: shift; property: "wipe"; from: 0; to: 1; duration: 900; easing.type: Easing.InOutSine }
+    NumberAnimation { id: fade; target: shift; property: "opacity"; to: 0; duration: 160 }
+    Connections {
+        target: shift.sectionView
+        function onOpenedChanged() { if (sweep.running) fade.restart() }
+        function onTargetChanged() { if (sweep.running) fade.restart() }
     }
     // 扫描线：墨色主线 + 橙色细线 + 斜纹带
     Item {
-        visible: shift.phase === 3
-        x: shift.edge + shift.feather * 0.5; y: shift.height / 2
+        x: (-0.2 + 1.4 * shift.wipe) * shift.width; y: shift.height / 2
         rotation: 14
         opacity: 0.75 * Math.sin(Math.PI * Math.min(1, shift.wipe * 1.15))
         Rectangle { x: -2; y: -shift.height * 1.5; width: 4; height: shift.height * 3; color: Theme.ink }
@@ -134,11 +49,11 @@ Item {
         }
     }
 
-    // 挡位铭牌：遮挡阶段出现，揭开开始后淡出
+    // 挡位铭牌随扫线淡出。
     Item {
         anchors.centerIn: parent
         width: 620; height: 220
-        opacity: shift.veil * Math.max(0, 1 - shift.wipe * 4)
+        opacity: Math.max(0, 1 - shift.wipe * 2)
         Rectangle { anchors.fill: parent; color: Theme.paper; border.width: 1.5; border.color: Theme.ink }
         Rectangle { width: parent.width; height: 4; color: Theme.accent }
         Repeater {
@@ -173,9 +88,7 @@ Item {
                 }
             }
             QtObject { id: hatchShift; property real offset: 0 }
-            NumberAnimation { target: hatchShift; property: "offset"; from: 0; to: 18; duration: 420; loops: Animation.Infinite; running: shift.phase === 2 && Theme.richMotion }
+            NumberAnimation { target: hatchShift; property: "offset"; from: 0; to: 18; duration: 420; loops: Animation.Infinite; running: shift.visible }
         }
     }
-    // 过渡期间挡住输入
-    MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.AllButtons; onWheel: wheel => wheel.accepted = true }
 }

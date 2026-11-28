@@ -186,6 +186,15 @@ class _DesktopRecovery:
 DesktopRecovery = _DesktopRecovery()
 
 
+class DesktopBackendClosed(Exception):
+    """本轮后端已经正常退出，无需继续桌面恢复。"""
+
+
+def check_recovery_needed(clean_exit: Path | None) -> None:
+    if clean_exit is not None and clean_exit.exists():
+        raise DesktopBackendClosed
+
+
 async def guard_ready() -> bool:
     """显式实机测试时核实本轮 SYSTEM 回退保护。"""
     test_root = os.environ.get("AUTO_MAS_RECOVERY_TEST_ROOT")
@@ -238,11 +247,15 @@ async def confirm_reboot(root: Path) -> bool:
         return False
 
 
-async def rebuild_or_reboot(manager: Any, store: DesktopRecoveryStore) -> int | None:
+async def rebuild_or_reboot(
+    manager: Any, store: DesktopRecoveryStore, *, clean_exit: Path | None = None
+) -> int | None:
     """在主桌面执行一次重建；失败才进入用户确认的电脑重启流程。"""
     control = store.control()
     root = store.root.parent.parent
-    if not await guard_ready():
+    ready = await guard_ready()
+    check_recovery_needed(clean_exit)
+    if not ready:
         control["phase"] = "paused"
         store.write("control.json", control)
         await DesktopRecovery.notify(
@@ -254,9 +267,12 @@ async def rebuild_or_reboot(manager: Any, store: DesktopRecoveryStore) -> int | 
     response = await manager._http_call(
         "/logoff", method="POST", payload={}, timeout=20
     )
+    check_recovery_needed(clean_exit)
     if response is None or response.get("ok") is not True:
         await asyncio.to_thread(manager.wts_terminate_child_session, True)
-    if await asyncio.to_thread(manager.wts_get_child_session_id) is not None:
+    previous_session = await asyncio.to_thread(manager.wts_get_child_session_id)
+    check_recovery_needed(clean_exit)
+    if previous_session is not None:
         control["phase"] = "paused"
         store.write("control.json", control)
         await DesktopRecovery.notify(
@@ -264,16 +280,21 @@ async def rebuild_or_reboot(manager: Any, store: DesktopRecoveryStore) -> int | 
         )
         return None
     for attempt in range(3):
+        check_recovery_needed(clean_exit)
         try:
             session_id = await manager.ensure_connected()
+        except Exception:
+            check_recovery_needed(clean_exit)
+            await DesktopRecovery.notify(f"注销后重建远程桌面失败（{attempt + 1}/3）")
+        else:
+            check_recovery_needed(clean_exit)
             if session_id is not None:
                 control["phase"] = "resuming"
                 store.write("control.json", control)
                 return session_id
-        except Exception:
-            await DesktopRecovery.notify(f"注销后重建远程桌面失败（{attempt + 1}/3）")
         if attempt < 2:
             await asyncio.sleep(5)
+    check_recovery_needed(clean_exit)
     if control["reboot_used"]:
         control["phase"] = "paused"
         store.write("control.json", control)
@@ -281,12 +302,18 @@ async def rebuild_or_reboot(manager: Any, store: DesktopRecoveryStore) -> int | 
             "同一故障已自动重启过电脑，停止自动恢复，等待人工处理"
         )
         return None
-    if not await guard_ready() or not await confirm_reboot(root):
+    ready = await guard_ready()
+    check_recovery_needed(clean_exit)
+    confirmed = ready and await confirm_reboot(root)
+    check_recovery_needed(clean_exit)
+    if not confirmed:
         control["phase"] = "paused"
         store.write("control.json", control)
         return None
     # 用户确认/倒计时结束后再次检查，不能使用弹窗前的旧保护状态。
-    if not await guard_ready():
+    ready = await guard_ready()
+    check_recovery_needed(clean_exit)
+    if not ready:
         control["phase"] = "paused"
         store.write("control.json", control)
         return None
@@ -294,6 +321,7 @@ async def rebuild_or_reboot(manager: Any, store: DesktopRecoveryStore) -> int | 
     store.write("control.json", control)
     # 此安全标记必须可靠落盘，否则无法满足“同一故障最多重启一次”。
     await asyncio.to_thread(manager.wts_terminate_child_session, True)
+    check_recovery_needed(clean_exit)
     process = await asyncio.create_subprocess_exec(
         "shutdown.exe",
         "/r",

@@ -20,7 +20,8 @@ FocusScope {
     property var api: null                  // BackendSupervisor（后端就绪时）
     property var enhanced: null             // EnhancedComponent
     // 增强挡位复用同一场景，按部门组织行列。
-    readonly property bool arrayMode: Theme.motion === "enhanced" && Theme.enhancedAvailable && !!d
+    // 异步加载 3D 时仍使用可交互的标准视图，加载完成后承接当前选项。
+    readonly property bool arrayMode: Theme.motion === "enhanced" && Theme.enhancedAvailable && !!arrayHostItem && !!d
     property var arrayHostItem: null        // Main.qml 里常驻的 ArchiveArray3D（未加载完时为 null）
     readonly property var arrayItem: arrayMode ? arrayHostItem : null
     readonly property bool arrayDetail: !!arrayItem && arrayItem.detailOpen
@@ -35,6 +36,13 @@ FocusScope {
         return [{name:d.zh, rows:items.map(it => it.name), rowIcons:items.map(it => it.artwork || it.icon || "")}]
     }
     property bool arrayPanelUsed: false
+    property bool keepDetailOnLoad: false
+    function restoreArrayDetail() {
+        if (!keepDetailOnLoad || !opened || !arrayItem?.column || arrayItem.targetReveal !== 1) return
+        keepDetailOnLoad = false
+        arrayItem.open()
+    }
+    onArrayColumnsChanged: if (keepDetailOnLoad) Qt.callLater(restoreArrayDetail)
     property bool syncingArray: false
     function syncArray() {
         if (syncingArray || !opened || !arrayItem || arrayItem.mode !== d.key || d.key === "queue" || workspace.record) return
@@ -101,8 +109,8 @@ FocusScope {
             cb(r)
         })
     }
-    // 依次请求多个接口：steps = [[name, path, body], ...]，全部返回后 done(map)
-    function callAll(steps, done) {
+    // 只读批量查询。重建窗口后复用的连接可能刚被服务端关闭，异步重试一次。
+    function readAll(steps, done) {
         const generation = sectionGeneration
         const out = {}
         let i = 0
@@ -111,9 +119,25 @@ FocusScope {
             if (i >= steps.length) { done(out); return }
             const st = steps[i++]
             if (!api) { out[st[0]]={code:0,message:"后端未连接"}; next(); return }
-            // body 为 null 表示 GET 接口
-            if (st[2] === null) api.get(st[1], text => { let r = { code: 0 }; try { r = JSON.parse(text) } catch (e) {} out[st[0]] = r; next() })
-            else call(st[1], st[2], r => { out[st[0]] = r; next() })
+            function read(retried) {
+                if (generation !== sectionGeneration || !api) return
+                const accept = r => {
+                    if (generation !== sectionGeneration) return
+                    if (!retried && r.code === 0 && r.transportError) {
+                        Qt.callLater(() => read(true))
+                        return
+                    }
+                    out[st[0]] = r
+                    next()
+                }
+                if (st[2] === null) api.get(st[1], text => {
+                    let r = {code:0}
+                    try { r = JSON.parse(text) } catch (e) {}
+                    accept(r)
+                })
+                else call(st[1],st[2],accept)
+            }
+            read(false)
         }
         next()
     }
@@ -258,6 +282,11 @@ FocusScope {
     }
     HomeRuns { id: previewRuns; api: null; watching: false }
     function setHomeCard(index, card) {
+        const current = homeCards[index]
+        // 后台刷新返回相同的内容时保留控件，避免取消用户已按下的鼠标。
+        if (current.placeholder === card.placeholder
+                && JSON.stringify(current.actions) === JSON.stringify(card.actions)
+                && JSON.stringify(current.blocks) === JSON.stringify(card.blocks)) return
         const next = homeCards.slice()
         next[index] = card
         homeCards = next
@@ -295,21 +324,25 @@ FocusScope {
         })
     }
     function fetchLive(key) {
+        if (d?.key !== key) return
         const generation = ++sectionGeneration
         schedulerNames = null
         snapshotPending = false
-        if (!api) { liveState = ""; return }
+        // 主页各卡独立显示占位、结果和重试，不继承上一个部门的加载状态。
+        liveState = api && key !== "home" ? "loading" : ""
+        liveMessage = ""
+        if (saves.busy && saves.affects(key)) {
+            saves.afterWrites(() => { if (generation === sectionGeneration && opened && d?.key === key) fetchLive(key) })
+            return
+        }
+        if (!api) return
         if (key === "activity") {
-            liveState = "loading"
             activityShelf.refresh(generation)
             return
         }
         if (key === "home") { loadQuickStart(); loadOverview(); return }
-        const supported = ["home", "scripts", "emulators", "queue", "scheduler", "localControls", "gamesign", "history", "settings"]
-        if (supported.indexOf(key) < 0) { liveState = ""; return }
-        liveState = "loading"
         if (key === "scripts") {
-            callAll([["s", "/api/scripts/get", { includeUsers: true }], ["e", "/api/info/combox/emulator", {}]],
+            readAll([["s", "/api/scripts/get", { includeUsers: true }], ["e", "/api/info/combox/emulator", {}]],
                     m => Qt.callLater(() => {
                         // 在网络回调返回后再构建托管卡片，切页时丢弃旧请求。
                         if (generation !== sectionGeneration || !opened || d?.key !== key) return
@@ -317,11 +350,11 @@ FocusScope {
                         else fail(m.s)
                     }))
         } else if (key === "queue") {
-            callAll([["q", "/api/queue/get", {}], ["s", "/api/info/combox/script", {}], ["sc", "/api/scripts/get", {}]], m => {
+            readAll([["q", "/api/queue/get", {}], ["s", "/api/info/combox/script", {}], ["sc", "/api/scripts/get", {}]], m => {
                 if (m.q.code !== 200) { fail(m.q); return }
                 const steps = []
                 m.q.index.forEach(q => { steps.push(["t" + q.uid, "/api/queue/time/get", { queueId: q.uid }]); steps.push(["i" + q.uid, "/api/queue/item/get", { queueId: q.uid }]) })
-                callAll(steps, n => {
+                readAll(steps, n => {
                     const times = {}, items = {}
                     m.q.index.forEach(q => { times[q.uid] = n["t" + q.uid]; items[q.uid] = n["i" + q.uid] })
                     // 队列项所选脚本的启动程序：阵列里作图标唱片
@@ -336,7 +369,7 @@ FocusScope {
             // 设置：QQ 机器人绑定状态决定开关能否打开；本地控制：虚拟显示驱动状态、远程桌面状态与热键控制队列
             const extra = key === "settings" ? [["q", "/api/setting/openclaw-qq/status", {}]]
                 : [["d", "/api/setting/virtual-display/status", {}], ["n", "/api/dispatch/navigation/state", null]]
-            callAll([["g", "/api/setting/get", {}], ["v", "/api/info/version", {}]].concat(extra), m => {
+            readAll([["g", "/api/setting/get", {}], ["v", "/api/info/version", {}]].concat(extra), m => {
                 if (m.g.code !== 200) { fail(m.g); return }
                 const ver = m.v.current_hash ? "本地 " + m.v.current_hash.slice(0, 8) : ""
                 if (key === "settings") { setLive(key, Live.settings(m.g.data, ver, m.q && m.q.code === 200 ? m.q : null)); return }
@@ -346,7 +379,7 @@ FocusScope {
                 pollDesk()
             })
         } else if (key === "gamesign") {
-            callAll([["t", "/api/tools/get", {}], ["a", "/api/tools/sign/account/list", {}]], m => m.t.code === 200 ? setLive(key, Live.sign(m.t.data, m.a.code === 200 ? m.a.data : {})) : fail(m.t))
+            readAll([["t", "/api/tools/get", {}], ["a", "/api/tools/sign/account/list", {}]], m => m.t.code === 200 ? setLive(key, Live.sign(m.t.data, m.a.code === 200 ? m.a.data : {})) : fail(m.t))
         } else if (key === "history") {
             if (!historyFilter.start) historyFilter = { start: today(-6), end: today(0), mode: 0 }
             const f = historyFilter
@@ -362,12 +395,12 @@ FocusScope {
             })
         } else if (key === "scheduler") {
             // 发起任务需要：任务列表、脚本名、各队列的队列项（从某脚本开始）、各脚本账号（账号范围）、当前电源动作
-            callAll([["q", "/api/queue/get", {}], ["t", "/api/info/combox/task", {}], ["cs", "/api/info/combox/script", {}],
+            readAll([["q", "/api/queue/get", {}], ["t", "/api/info/combox/task", {}], ["cs", "/api/info/combox/script", {}],
                      ["s", "/api/scripts/get", { includeUsers: true }], ["p", "/api/dispatch/get/power", {}]], m => {
                 if (!currentScheduler(generation)) return
                 const queues = m.q
                 const steps = queues.code === 200 ? queues.index.map(q => ["i" + q.uid, "/api/queue/item/get", { queueId: q.uid }]) : []
-                callAll(steps, items => {
+                readAll(steps, items => {
                     if (!currentScheduler(generation)) return
                     api.get("/api/dispatch/runtime-snapshot", text => {
                         if (!currentScheduler(generation)) return
@@ -416,49 +449,75 @@ FocusScope {
                     })
                 })
             })
+        } else liveState = ""
+    }
+    FormSaves { id: saves; host: view; archive: panel }
+    property alias formSaves: saves
+    readonly property bool saving: saves.busy
+    function save(then) { saves.manual(then) }
+    function keepEditing(record) {
+        // 再次进入时已有可编辑的缓存。读请求早于这次编辑，迟到的旧配置不能重建正在输入的表单。
+        if (liveState === "loading" && record === item && d && live[d.key]) {
+            ++sectionGeneration
+            if (emulatorPage) ++emulatorConfigs.readId
+            liveState = "ok"
         }
     }
-    // 保存：只提交改过的字段，同一接口的字段合并成一个请求
-    property bool saving: false
-    function save(then) {
-        if (saving) return
-        const it = item
-        if (!it || !it.live) return
-        if (runLocked && it.lockAll) { toast.show("任务运行中，配置已锁定；任务结束后可编辑"); return }
-        const reqs = Live.collect(it)
-        if (!reqs.length) { toast.show("没有需要保存的改动"); if (then) then(); return }
-        const snapshot = []
-        Live.eachSpec(it, spec => {
-            if (spec.dirty && spec.key) snapshot.push({ spec: spec, value: JSON.stringify(Live.valueOf(spec)) })
-        })
-        saving = true
-        let i = 0
-        const next = () => {
-            if (i >= reqs.length) {
-                snapshot.forEach(saved => {
-                    if (JSON.stringify(Live.valueOf(saved.spec)) === saved.value) saved.spec.dirty = false
-                })
-                saving = false
-                panel.edits++
-                toast.show("已保存到后端 · " + reqs.length + " 个请求")
-                if (it.reloadOnSave) fetchLive(d.key)
-                if (then) then()
-                return
-            }
-            const q = reqs[i++]
-            call(q.path, q.body, r => {
-                if (r.code === 200) {
-                    if (q.path === "/api/setting/update" && q.body.data?.UI) uiSettings(q.body.data.UI)
-                    if (q.path === "/api/setting/update" && q.body.data?.Hotkey)
-                        homeHotkeys = Object.assign({}, homeHotkeys || {}, q.body.data.Hotkey)
-                    if (q.path === "/api/scripts/update" || q.path === "/api/scripts/user/update")
-                        scriptShelf.acknowledge(q)
-                    next()
-                }
-                else { saving = false; toast.show("保存失败：" + (r.message || q.path)) }
-            })
+    function runLockedFor(job) {
+        const record = job.record
+        if (!record?.uid) return false
+        if (record.lockAll) return Live.scriptLocked(runtimeTasks,record.uid)
+        return Live.queueLocked(runtimeTasks,record.uid) && job.fields.some(f => f.lock || f.spec?.lock)
+    }
+    function saveLocal(request) {
+        const data = request.body.data
+        if (request.target.local === "port") {
+            const why = api ? api.savePorts(data.backendPort) : "后端未连接"
+            return {code:why ? 0 : 200,message:why}
         }
-        next()
+        if (data.theme !== undefined) view.Window.window.setTheme(data.theme)
+        if (data.motion !== undefined) {
+            if (data.motion === "enhanced" && !Theme.enhancedAvailable) return {code:0,message:"增强组件尚未就绪"}
+            const why = enhanced ? enhanced.choose(data.motion) : ""
+            if (why) return {code:0,message:why}
+            keepDetailOnLoad = data.motion === "enhanced" && opened && !arrayMode
+            Theme.requestMotion(data.motion)
+        }
+        return {code:200}
+    }
+    function savedRequest(record, request, result) {
+        const data = request.body.data
+        if (record.nativeFile) {
+            record.revision = result.revision || record.revision
+            if (!record.live) record.source.previewText = request.body.content
+        } else if (record.afterSave) record.afterSave(request)
+        else if (request.path === "/api/setting/update") {
+            if (data.UI) uiSettings(data.UI)
+            if (data.Hotkey) homeHotkeys = Object.assign({},homeHotkeys || {},data.Hotkey)
+        } else if (request.path === "/api/scripts/update" || request.path === "/api/scripts/user/update") {
+            scriptShelf.acknowledge(request)
+        } else if (request.path === "/api/emulator/update" && data.Info) {
+            emulatorConfigs.saved(record,data.Info)
+        } else if (request.path === "/api/tools/sign/account/update" && live.gamesign) {
+            const id = request.body.accountId
+            for (const card of live.gamesign) Live.eachSpec(card,(s,p) => {
+                if ((s.save || p.save)?.base?.accountId !== id || s.dirty || s.lastWrite) return
+                if ((s.key === "Name" || s.key === "Enabled") && data[s.key] !== undefined) s.v = s.saved = data[s.key]
+            })
+            if (data.Name !== undefined) {
+                const list = live.gamesign.map(card => card.sortId === id ? Object.assign({},card,{name:data.Name,sortLabel:data.Name}) : card)
+                live = Object.assign({},live,{gamesign:list})
+            }
+        } else if (record.reloadOnSave && opened && d?.key === "queue") {
+            if (data.Info?.Name !== undefined && request.path === "/api/queue/update")
+                setLive("queue",live.queue.map(q => q.uid === record.uid ? Object.assign({},q,{name:data.Info.Name}) : q))
+            if (data.Info?.CycleEnabled !== undefined || data.Info?.ScriptId !== undefined)
+                saves.afterWrites(() => { if (opened && d?.key === "queue") fetchLive("queue") })
+        }
+    }
+    function prepareRelease(done) {
+        saves.flush()
+        saves.manualRelease(done)
     }
     ActivityShelf { id: activityShelf; host:view }
     ArchiveWorkspace { id: workspace; host: view; archive: panel }
@@ -470,10 +529,11 @@ FocusScope {
     }
 
     function exec(op) {
+        const section = d?.key
         const done = r => {
             if (r.code === 200 || r.code === undefined) {
                 toast.show(op.show && r.message ? r.message : (op.done || "已完成"))
-                if (op.reload) fetchLive(d.key)
+                if (op.reload && opened && d?.key === section) fetchLive(section)
                 if (op.path === "/api/child-session/window" && r.data?.hostStatus) {
                     deskStatusRequest++
                     env = Object.assign({}, env, {desk:r.data})
@@ -568,11 +628,6 @@ FocusScope {
             else toast.show("打包日志失败")
             return
         }
-        if (op.savePorts) {
-            const err = api.savePorts(Number(Live.pick(item, "backendPort")))
-            toast.show(err ? "保存失败：" + err : "端口已保存，下次启动时生效")
-            return
-        }
         if (op.refreshReplays) { loadReplayArchive(); return }
         if (op.replayPath) {
             if (!fileLocations.openFile(op.replayPath)) toast.show("无法打开回放文件，请检查文件是否存在")
@@ -582,7 +637,7 @@ FocusScope {
         if (op.captureHotkey) {
             const field = op.captureHotkey
             recorder.bossMode = !!op.boss
-            recorder.begin(value => { field.v = value; field.dirty = true; panel.edits++; panel.rebuild(); toast.show("热键已录入，请保存配置后生效") })
+            recorder.begin(value => { panel.edit(field,value,true); panel.rebuild() })
             return
         }
         if (!op.path) { if (op.reload) fetchLive(d.key); return }
@@ -618,12 +673,15 @@ FocusScope {
     signal closed()
 
     visible: busy
+    enabled: opened
     // 部门说明不在画面上显示（不加底部白字），只提供给读屏
     Accessible.name: d ? d.zh : ""
     Accessible.description: conf ? conf.caption + " 共 " + items.length + " 项。" : ""
 
     // ── 打开 / 关闭 ──────────────────────────────────────────────────────
     function open(i, r, tileItem) {
+        const resuming = returning && index === i
+        if (returning && !resuming && morph.visible && Theme.richMotion) outgoingCard.finishFlight()
         if (hub) { r = hub.liveTileRect(i); hub.hiddenIndex = i }
         returning = false
         arrayPanelUsed = false
@@ -635,17 +693,22 @@ FocusScope {
         landed = false
         opened = true
         // 增强阵列：方块直接消失不再重建，阵列飞入
-        if (arrayMode) { landed = true; setupArray() }
-        else morph.start(r, tileItem, false)
+        if (arrayMode) { morph.cancel(); landed = true; setupArray(resuming) }
+        else {
+            morph.start(r, tileItem, false, resuming && morph.visible)
+            chain.open(items, d.n, target, resuming)
+        }
         revealAnim.stop(); hideAnim.stop()
         revealAnim.start()
-        if (!arrayMode) chainDelay.restart()
         forceActiveFocus()
     }
     function close() {
-        ++sectionGeneration
         if (!opened) return
+        ++sectionGeneration
+        if (isHome) { ++quickRequest; ++overviewRequest }
+        keepDetailOnLoad = false
         opened = false
+        if (hub) hub.focusCurrent()
         landed = false
         revealAnim.stop()
         hideAnim.start()
@@ -660,7 +723,7 @@ FocusScope {
             return
         }
         const r = hub ? hub.liveTileRect(index) : morph.tileRect
-        morph.start(r, null, true)
+        morph.start(r, null, true, morph.visible)
     }
     // 首尾循环：越过末张（或首张）直接接到另一端，录像带串按同一方向继续滑过去（不提示、不需要二次滚动）
     function select(k, d) {
@@ -675,6 +738,7 @@ FocusScope {
         go(k, d || (k > target ? 1 : -1))
     }
     function go(next, d) {
+        keepDetailOnLoad = false
         dir = d
         target = next
         if (showingOnlineHome && next === 1) loadOverview()
@@ -687,7 +751,6 @@ FocusScope {
     property int dir: 1
     property var memory: ({})               // 部门 key → 上次停留的条目
 
-    Timer { id: chainDelay; interval: 260; onTriggered: chain.open(view.items, view.d.n, view.target) }
     NumberAnimation { id: revealAnim; target: view; property: "reveal"; to: 1; duration: 700; easing.type: Easing.OutCubic }
     NumberAnimation { id: hideAnim; target: view; property: "reveal"; to: 0; duration: 260 }
 
@@ -705,7 +768,6 @@ FocusScope {
         if (modal.shown) { if (k === Qt.Key_Escape) modal.close(); event.accepted = true; return }
         const editor = view.Window.window?.activeFocusItem
         if (editor && typeof editor.cursorPosition === "number" && !editor.readOnly && k !== Qt.Key_Escape) return
-        if (arrayMode && !arrayItem && k !== Qt.Key_Escape) return
         // WASD 与方向键等价
         if (k === Qt.Key_W) k = Qt.Key_Up
         else if (k === Qt.Key_S) k = Qt.Key_Down
@@ -741,7 +803,7 @@ FocusScope {
         }
     }
     WheelHandler {
-        enabled: view.opened
+        enabled: view.opened && !modal.shown
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         onWheel: event => {
             if (scriptShelf.visible && scriptShelf.sortableMode && scriptShelf.overDock(Qt.point(event.x,event.y))) {
@@ -802,9 +864,7 @@ FocusScope {
                 }
                 return
             }
-            // 在改变选中档案前丢弃溢出的输入，让录像盒与右侧档案始终指向同一项。
-            if (delta && chain.queue.length + Number(chain.stepping) < 3)
-                view.select(view.target + (delta < 0 ? 1 : -1))
+            if (delta) view.select(view.target + (delta < 0 ? 1 : -1))
             event.accepted = true
         }
     }
@@ -816,6 +876,8 @@ FocusScope {
         }
     }
     function finishClose() {
+        if (!returning || opened) return
+        if (hub) hub.hiddenIndex = -1
         returning = false
         index = -1
         closed()
@@ -1009,6 +1071,7 @@ FocusScope {
             view.applyArraySelection(lane,row)
         }
         function onFlownOut() { if (!view.opened) view.finishClose() }
+        function onClosed() { saves.leave() }
     }
     function applyArraySelection(lane,row) {
         if (syncingArray || !arrayItem || !items.length) return
@@ -1029,8 +1092,9 @@ FocusScope {
             b.focus = row
         }
     }
-    function setupArray() {
+    function setupArray(resuming) {
         if (!arrayItem || !d) return
+        if (resuming && arrayItem.mode === d.key) { arrayItem.flyIn(true); return }
         arrayItem.mode = d.key
         arrayItem.columns = Qt.binding(() => view.arrayColumns)
         arrayItem.sectionCode = d.code
@@ -1041,8 +1105,12 @@ FocusScope {
         arrayItem.flyIn()
     }
     onArrayItemChanged: {
-        if (opened && arrayItem) setupArray()
-        else if (opened && !arrayMode && d) chain.open(items,d.n,target)
+        if (returning && !morph.visible && !arrayItem) finishClose()
+        else if (opened && arrayItem) {
+            morph.cancel(); landed = true; chain.close(); setupArray()
+            if (keepDetailOnLoad) Qt.callLater(restoreArrayDetail)
+        }
+        else if (opened && !arrayMode && d) { landed = true; chain.open(items,d.n,target) }
     }
 
     // ── 左下：录像带串 + 访问等级 ───────────────────────────────────────────
@@ -1244,13 +1312,15 @@ FocusScope {
             width: parent.width - 60
             height: parent.height - 40
             dept: view.d
+            editScope: !view.opened || !view.item ? "" : JSON.stringify([view.index,
+                view.item.uid || view.item.sortId || view.item.en, workspace.record ? workspace.generation : 0, tab])
             item: workspace.record || (!view.arrayMode || view.arrayDetail || view.arrayPanelUsed ? view.item : null)
             itemIndex: view.target
-            // 后端还在读取本部门数据时，档案卡停在合拢状态；读取完成（或失败）立即揭开
+            // 仅首次读取时保持遮罩；已有内容可在后台刷新期间继续操作。
             saving: view.saving
             runLocked: view.runLocked
             env: view.env
-            loading: view.liveState === "loading"
+            loading: view.opened && view.liveState === "loading" && !view.isLive
             onToast: text => toast.show(text)
             onConfirmDelete: (name, api) => modal.open(name, api)
             emulatorManager: view.emulatorPage && !workspace.record ? emulatorConfigs : null
@@ -1377,7 +1447,14 @@ FocusScope {
         searchHit = (k + searchHits.length) % searchHits.length
         const h = searchHits[searchHit]
         if (h.i !== target) select(h.i)
-        if (h.tab >= 0) Qt.callLater(() => { panel.tab = h.tab; if (arrayMode) syncArray() })
+        if (h.tab >= 0) {
+            const generation = sectionGeneration
+            Qt.callLater(() => {
+                if (generation !== sectionGeneration || searchHits[searchHit] !== h || target !== h.i) return
+                panel.tab = h.tab
+                if (arrayMode) syncArray()
+            })
+        }
     }
     SearchField {
         id: sectionSearch
@@ -1443,7 +1520,8 @@ FocusScope {
         property bool shown: false
         property real p: 0
         property string api: ""
-        visible: p > 0
+        visible: shown || p > 0
+        enabled: shown
         function open(name, a) {
             title = "确认删除"; okText = "删除"; danger = true; onOk = null
             api = a
@@ -1470,17 +1548,13 @@ FocusScope {
             if (!shown) return
             shown = false
             inAnim.stop()
-            outAnim.done = done || null
+            onOk = null
             outAnim.restart()
             view.forceActiveFocus()
+            if (done) done()
         }
         NumberAnimation { id: inAnim; target: modal; property: "p"; to: 1; duration: Theme.richMotion ? 300 : 0; easing.type: Easing.OutCubic }
-        NumberAnimation {
-            id: outAnim
-            property var done: null
-            target: modal; property: "p"; to: 0; duration: Theme.richMotion ? 200 : 0; easing.type: Easing.InCubic
-            onFinished: if (done) { const f = done; done = null; f() }
-        }
+        NumberAnimation { id: outAnim; target: modal; property: "p"; to: 0; duration: Theme.richMotion ? 200 : 0; easing.type: Easing.InCubic }
         Rectangle {
             anchors.fill: parent
             color: Theme.dark ? Qt.rgba(0.04, 0.07, 0.08, 0.55) : Qt.rgba(0.9, 0.89, 0.87, 0.6)
@@ -1557,7 +1631,7 @@ FocusScope {
                             Accessible.name: modelData
                             Component.onCompleted: if (index === 0) modal.cancelRef = mb
                             function trigger() {
-                                if (danger && modal.onOk) { const f = modal.onOk; modal.close(() => f()) }
+                                if (danger && modal.onOk) modal.close(modal.onOk)
                                 else if (danger) modal.close(() => toast.show("已删除"))
                                 else modal.close()
                             }
@@ -1620,6 +1694,29 @@ FocusScope {
     }
 
     // ── 过渡体：方块 ↔ 部门卡 ────────────────────────────────────────────
+    Rectangle {
+        id: outgoingCard
+        z: 49
+        enabled: false
+        visible: flight.running
+        property rect startRect
+        property rect endRect
+        property real progress: 1
+        x: startRect.x + (endRect.x - startRect.x) * progress
+        y: startRect.y + (endRect.y - startRect.y) * progress
+        width: startRect.width + (endRect.width - startRect.width) * progress
+        height: startRect.height + (endRect.height - startRect.height) * progress
+        opacity: 1 - progress
+        function finishFlight() {
+            const box = morph.at(morph.p)
+            startRect = Qt.rect(box.cx - box.w/2,box.cy - box.h/2,box.w,box.h)
+            endRect = morph.tileRect
+            color = morph.colorAt(morph.p,1)
+            flight.restart()
+        }
+        NumberAnimation { id: flight; target: outgoingCard; property: "progress"; from: 0; to: 1; duration: 180; easing.type: Easing.OutCubic }
+    }
+
     Item {
         id: morph
         z: 50
@@ -1636,10 +1733,15 @@ FocusScope {
         readonly property var durations: ({ arc: 720, stretch: 640, fold: 820, echo: 760 })
         readonly property var kinds: ["arc", "stretch", "fold", "echo"]
 
-        function start(r, tileItem, rev) {
+        function cancel() {
+            anim.stop()
+            visible = false
+        }
+        function start(r, tileItem, rev, resuming) {
+            anim.stop()
             tileRect = r
             reverse = rev
-            if (!rev) {
+            if (!rev && !resuming) {
                 kind = kinds[Math.floor(Math.random() * kinds.length)]
                 sign = Math.random() < 0.5 ? -1 : 1
                 const st = view.d.style
@@ -1647,10 +1749,9 @@ FocusScope {
                 snap.sourceItem = tileItem
                 snap.scheduleUpdate()
             }
-            anim.stop()
-            anim.from = rev ? 1 : 0
+            anim.from = resuming ? p : (rev ? 1 : 0)
             anim.to = rev ? 0 : 1
-            anim.duration = durations[kind]
+            anim.duration = Theme.richMotion ? Math.round(durations[kind] * Math.abs(anim.to - anim.from)) : 0
             p = anim.from
             visible = true
             anim.start()
@@ -1714,11 +1815,8 @@ FocusScope {
             easing.type: Easing.Linear
             onFinished: {
                 if (morph.reverse) {
-                    if (view.hub) view.hub.hiddenIndex = -1
                     morph.visible = false
-                    view.returning = false
-                    view.index = -1
-                    view.closed()
+                    view.finishClose()
                 } else {
                     view.landed = true
                     morph.visible = false
