@@ -461,6 +461,7 @@ def main(argv: list[str] | None = None):
                     app.state.background_status = "failed"
                     logger.error(f"后台初始化失败: {timer_error}")
                 else:
+                    await DesktopRecovery.confirm_clean_start()
                     app.state.background_status = "ready"
                     if not warnings:
                         logger.info("后端后台初始化完成")

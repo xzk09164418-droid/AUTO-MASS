@@ -254,17 +254,21 @@ class _ChildSessionManager:
             return False
 
     @staticmethod
-    def wts_get_child_session_id() -> int | None:
+    def wts_get_child_session_id(*, strict: bool = False) -> int | None:
         """直接调用 wtsapi32.dll 获取当前活跃的 Child Session ID。"""
         if os.name != "nt":
             return None
         try:
             session_id = ctypes.c_uint(NO_CHILD_SESSION_ID)
-            ok = ctypes.windll.wtsapi32.WTSGetChildSessionId(ctypes.byref(session_id))
+            api = ctypes.WinDLL("wtsapi32", use_last_error=True)
+            ok = api.WTSGetChildSessionId(ctypes.byref(session_id))
             if ok and session_id.value != NO_CHILD_SESSION_ID:
                 return int(session_id.value)
-        except Exception:
-            pass
+            if not ok and strict and (error := ctypes.get_last_error()) != 1168:
+                raise ctypes.WinError(error)
+        except OSError:
+            if strict:
+                raise
         return None
 
     @staticmethod
@@ -529,8 +533,35 @@ class _ChildSessionManager:
         arguments: str,
         working_directory: str,
     ) -> None:
+        """线程池中的每次调度自行持有 COM apartment。"""
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        failure = None
+        try:
+            _ChildSessionManager._run_scheduled_task(
+                session_id, executable_path, arguments, working_directory
+            )
+        except pythoncom.com_error as exc:
+            # 别把持有 COM 对象的 traceback 带出已关闭的线程 apartment。
+            failure = pythoncom.com_error(*exc.args)
+        finally:
+            pythoncom.CoUninitialize()
+        if failure is not None:
+            raise failure
+
+    @staticmethod
+    def _run_scheduled_task(
+        session_id: int,
+        executable_path: str,
+        arguments: str,
+        working_directory: str,
+    ) -> None:
         """Python 原生调用 Schedule.Service COM 在目标 Child Session 启动进程（与 BGI 逻辑完全一致）。"""
+        import pythoncom
+        import win32api
         import win32com.client  # type: ignore[import-untyped]
+        import win32con
 
         scheduler = win32com.client.Dispatch("Schedule.Service")
         scheduler.Connect()
@@ -548,6 +579,8 @@ class _ChildSessionManager:
         task_def.Settings.StopIfGoingOnBatteries = False
         task_def.Settings.ExecutionTimeLimit = "PT0S"
 
+        account = win32api.GetUserNameEx(win32con.NameSamCompatible)
+        task_def.Principal.UserId = account
         task_def.Principal.LogonType = TASK_LOGON_INTERACTIVE_TOKEN
         task_def.Principal.RunLevel = TASK_RUN_LEVEL_HIGHEST
 
@@ -562,13 +595,17 @@ class _ChildSessionManager:
                 task_name,
                 task_def,
                 TASK_CREATE,
-                None,
+                account,
                 None,
                 TASK_LOGON_INTERACTIVE_TOKEN,
                 None,
             )
+            # 显式传 VT_NULL 和空用户名，避免动态 COM 将 Python 的 None 转为错误参数。
             running = registered.RunEx(
-                None, TASK_RUN_USE_SESSION_ID, int(session_id), None
+                win32com.client.VARIANT(pythoncom.VT_NULL, None),
+                TASK_RUN_USE_SESSION_ID,
+                int(session_id),
+                "",
             )
             # 进入运行态即可清理任务定义，不固定等待 15 秒。
             deadline = time.monotonic() + 15.0
@@ -580,6 +617,21 @@ class _ChildSessionManager:
             with suppress(Exception):
                 root_folder.DeleteTask(task_name, 0)
 
+    async def _ready_backend_session(self) -> int:
+        import win32ts
+
+        # 刚注销再登录时，宿主短暂保留上轮 ID。登录会话进入 Active 后才能投递交互任务。
+        for _ in range(15):
+            sid = await self.ensure_connected()
+            sessions = await asyncio.to_thread(win32ts.WTSEnumerateSessions, None, 1, 0)
+            if sid is not None and any(
+                item["SessionId"] == sid and item["State"] == win32ts.WTSActive
+                for item in sessions
+            ):
+                return sid
+            await asyncio.sleep(1)
+        raise RuntimeError("桌面分身已连接，但 Windows 登录会话尚未就绪")
+
     async def launch_in_child_session(
         self,
         program: Path | str,
@@ -587,10 +639,17 @@ class _ChildSessionManager:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
         raw_arguments: str | None = None,
+        task_backend: bool = False,
     ) -> ChildSessionWrappedProcess:
         """通过包装器模式（Wrapper）在本地远程桌面（Child Session）中启动程序并跟踪运行状态与退出码。"""
 
-        session_id = await self.ensure_connected()
+        from app.utils.platform.windows.session import EXECUTION_SESSION_ENV
+
+        session_id = (
+            await self._ready_backend_session()
+            if task_backend
+            else await self.ensure_connected()
+        )
         if session_id is None:
             raise RuntimeError("未能获取可用的本地远程桌面 (Child Session) 会话 ID")
 
@@ -598,6 +657,8 @@ class _ChildSessionManager:
         job_id = uuid.uuid4().hex
         state_file = (self._state_dir / f"job_{job_id}.json").resolve()
         env_file: Path | None = None
+        if task_backend:
+            env = {**(env or {}), EXECUTION_SESSION_ENV: str(session_id)}
         if env:
             env_file = (self._state_dir / f"job_{job_id}.env.json").resolve()
             env_file.write_text(json.dumps(env, ensure_ascii=False), encoding="utf-8")
@@ -636,25 +697,52 @@ class _ChildSessionManager:
         if pythonw_exe.is_file():
             python_exe = str(pythonw_exe)
 
-        # 优先通过 C# ChildSessionHost 的 /launch 接口触发 Schedule.Service，若不可达则走 Python COM
-        resp = await self._http_call(
-            "/launch",
-            method="POST",
-            payload={
-                "executablePath": python_exe,
-                "arguments": quoted_args,
-                "workingDirectory": str(Path.cwd().resolve()),
-            },
-            timeout=40.0,
-        )
-        if not resp or not resp.get("ok"):
-            await asyncio.to_thread(
-                self._launch_via_task_scheduler_sync,
-                session_id,
-                python_exe,
-                quoted_args,
-                str(Path.cwd().resolve()),
+        # 普通程序沿用宿主 /launch。任务后端的环境和监督器都绑定同一会话，
+        # 因此用指定 ID 的 RunEx，避免宿主在登录切换时另选一个会话。
+        resp = None
+        if not task_backend:
+            resp = await self._http_call(
+                "/launch",
+                method="POST",
+                payload={
+                    "executablePath": python_exe,
+                    "arguments": quoted_args,
+                    "workingDirectory": str(Path.cwd().resolve()),
+                },
+                timeout=40.0,
             )
+        if not resp or not resp.get("ok"):
+            from pywintypes import com_error
+
+            attempts = 3 if task_backend else 1
+            for attempt in range(attempts):
+                if state_file.is_file():
+                    break  # 宿主的回复丢失，但包装器已启动。
+                try:
+                    await asyncio.to_thread(
+                        self._launch_via_task_scheduler_sync,
+                        session_id,
+                        python_exe,
+                        quoted_args,
+                        str(Path.cwd().resolve()),
+                    )
+                    break
+                except com_error as exc:
+                    codes = (exc.hresult, exc.excepinfo[5] if exc.excepinfo else None)
+                    if attempt + 1 == attempts or -2147024894 not in codes:
+                        raise
+                    logger.warning(
+                        f"计划任务未能进入 Session={session_id} (0x80070002)，重新确认登录会话"
+                    )
+                    await asyncio.sleep(2)
+                    if state_file.is_file():
+                        break
+                    session_id = await self._ready_backend_session()
+                    assert env is not None and env_file is not None
+                    env[EXECUTION_SESSION_ENV] = str(session_id)
+                    env_file.write_text(
+                        json.dumps(env, ensure_ascii=False), encoding="utf-8"
+                    )
 
         wrapped = ChildSessionWrappedProcess(
             job_id=job_id,

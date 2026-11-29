@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import subprocess
 import sys
 import uuid
 from contextlib import suppress
@@ -9,12 +10,60 @@ from pathlib import Path
 
 import psutil
 
+from app.services.desktop_recovery_store import (
+    DesktopRecoveryStore,
+    RecoveryRecordError,
+)
 from app.utils.logger import get_logger
 
 logger = get_logger("桌面执行环境")
 PARENT_PID_ENV = "AUTO_MAS_DESKTOP_PARENT_PID"
 PARENT_TIME_ENV = "AUTO_MAS_DESKTOP_PARENT_TIME"
 CLEAN_EXIT_ENV = "AUTO_MAS_DESKTOP_CLEAN_EXIT"
+
+
+def _start_clean_restart() -> None:
+    script = Path(__file__).resolve().parents[2] / "scripts" / "force-restart.ps1"
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Root",
+            str(Path.cwd()),
+            "-CleanRecovery",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    logger.warning("主桌面已启动保留配置的独立重置助手")
+
+
+async def _handoff_or_wait(
+    store: DesktopRecoveryStore,
+    *,
+    wait_reboot: bool = False,
+    clean_exit: Path | None = None,
+) -> bool:
+    from app.core.desktop_recovery import check_recovery_needed
+
+    while True:
+        check_recovery_needed(clean_exit)
+        phase = store.supervisor_control()["phase"]
+        if (store.root / "clean-restart.json").is_file() or (
+            phase == "paused" and store.request_clean_restart("desktop_paused")
+        ):
+            _start_clean_restart()
+            return True
+        if phase != "paused" and not (wait_reboot and phase == "reboot"):
+            return False
+        await asyncio.sleep(2)
 
 
 def acknowledge_clean_exit() -> None:
@@ -85,13 +134,24 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
         DesktopBackendClosed,
         DesktopRecovery,
         check_recovery_needed,
+        pause_recovery,
         rebuild_or_reboot,
     )
 
     # 桥接进程只加载全局设置，不启动定时器、不迁移脚本配置、不创建第二份任务队列。
     await Config.connect(Config.config_path / "Config.json")
-    if not ChildSessionManager.enabled:
-        return None
+    store = DesktopRecovery.store
+    reset_request = store.root / "clean-restart.json"
+    enabled = ChildSessionManager.enabled
+    if not enabled and not reset_request.is_file():
+        # 用户刚关闭分身时也接手上一版遗留的故障暂停。普通主桌面启动不创建恢复记录。
+        if store.reset_trial.is_file() or not (store.root / "control.json").is_file():
+            return None
+        try:
+            if store.control()["phase"] != "paused":
+                return None
+        except RecoveryRecordError:
+            return None
     # 登录任务也会被子会话登录触发；只有主桌面的桥接进程可以创建后端。
     existing_session = ChildSessionManager.wts_get_child_session_id()
     if existing_session is None:
@@ -101,29 +161,35 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
     if actual_session == existing_session:
         logger.info("忽略子会话内重复触发的启动入口，等待主桌面启动任务后端")
         return 0
-    store = DesktopRecovery.store
+    if reset_request.is_file() or (
+        not enabled and store.request_clean_restart("desktop_paused")
+    ):
+        _start_clean_restart()
+        return 0
+    if not enabled:
+        return None
     control = store.initialize()
     if not (store.root / "tasks.json").exists() and control["phase"] == "idle":
         store.write("tasks.json", {"tasks": {}})
-    # 暂停标记不能因启动器重启而丢失；人工恢复由独立管理命令显式执行。
-    while control["phase"] == "paused":
-        await asyncio.sleep(2)
-        control = store.control()
+    if await _handoff_or_wait(store):
+        return 0
     session_id = None
-    for attempt in range(3):
-        try:
-            session_id = await ChildSessionManager.ensure_connected()
-            if session_id is not None:
-                break
-        except Exception:
-            await DesktopRecovery.notify(f"启动时连接远程桌面失败（{attempt + 1}/3）")
-        if attempt < 2:
-            await asyncio.sleep(5)
+    if "logoff_retry" not in store.control():
+        for attempt in range(3):
+            try:
+                session_id = await ChildSessionManager.ensure_connected()
+                if session_id is not None:
+                    break
+            except Exception:
+                await DesktopRecovery.notify(
+                    f"启动时连接远程桌面失败（{attempt + 1}/3）"
+                )
+            if attempt < 2:
+                await asyncio.sleep(5)
     while session_id is None:
         session_id = await rebuild_or_reboot(ChildSessionManager, store)
-        if session_id is None:
-            while store.control()["phase"] in {"paused", "reboot"}:
-                await asyncio.sleep(2)
+        if session_id is None and await _handoff_or_wait(store, wait_reboot=True):
+            return 0
     if actual_session == session_id:
         logger.info("忽略子会话内未受监督的启动入口")
         return 0
@@ -149,10 +215,9 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
     try:
         hotkeys = asyncio.create_task(run_hotkey_relay(http_port))
         while True:
+            if await _handoff_or_wait(store):
+                return 0
             control = store.control()
-            while control["phase"] == "paused":
-                await asyncio.sleep(2)
-                control = store.control()
             resuming = control["phase"] in {"resuming", "reboot", "recovering"}
             env[EXECUTION_SESSION_ENV] = str(session_id)
             env[RESUME_ENV] = "1" if resuming else "0"
@@ -162,19 +227,36 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
             (store.root / "request.json").unlink(missing_ok=True)
             clean_exit = store.root / f"closed-{uuid.uuid4().hex}"
             env[CLEAN_EXIT_ENV] = str(clean_exit)
-            process = await ChildSessionManager.launch_in_child_session(
-                sys.executable,
-                str(Path(__file__).resolve().parents[2] / "main.py"),
-                *argv,
-                cwd=Path.cwd(),
-                env=env,
-            )
+            try:
+                process = await ChildSessionManager.launch_in_child_session(
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[2] / "main.py"),
+                    *argv,
+                    cwd=Path.cwd(),
+                    env=env,
+                    task_backend=True,
+                )
+            except Exception as error:
+                if not resuming and not store.reset_trial.is_file():
+                    raise
+                await pause_recovery(store, f"恢复后的任务后端未能启动: {error}")
+                continue
+            session_id = process.session_id
             logger.info(f"主桌面监督任务后端，Session={session_id}，恢复={resuming}")
             failures = 0
             while True:
                 check_recovery_needed(clean_exit)
+                if reset_request.is_file():
+                    _start_clean_restart()
+                    return 0
                 request = (store.root / "request.json").exists()
                 if process.returncode is not None and not request:
+                    if store.reset_trial.is_file():
+                        await pause_recovery(
+                            store,
+                            f"重置后任务后端在就绪前退出（退出码 {process.returncode}）",
+                        )
+                        return process.returncode or 1
                     if process.returncode == 0 or not store.tasks():
                         return process.returncode
                     store.write("request.json", {"reason": "任务后端异常退出"})
@@ -213,10 +295,10 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
                 check_recovery_needed(clean_exit)
                 if replacement is not None:
                     break
-                # 不清理宿主或再次弹倒计时，等待明确的人工恢复命令。
-                while store.control()["phase"] in {"paused", "reboot"}:
-                    await asyncio.sleep(2)
-                    check_recovery_needed(clean_exit)
+                if await _handoff_or_wait(
+                    store, wait_reboot=True, clean_exit=clean_exit
+                ):
+                    return 0
             # 注销后包装器无法再更新退出文件，不等待旧文件变成 exited。
             process.state_file.with_name(f"job_{process.job_id}.env.json").unlink(
                 missing_ok=True
@@ -232,6 +314,7 @@ async def relay_to_execution_session(argv: list[str], *, http_port: int) -> int 
         ):
             store.write("tasks.json", {"tasks": {}})
             if control["phase"] != "idle":
+                control.pop("logoff_retry", None)
                 store.write("control.json", {**control, "phase": "idle"})
         request.unlink(missing_ok=True)
         return 0

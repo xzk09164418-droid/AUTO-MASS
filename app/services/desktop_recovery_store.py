@@ -14,6 +14,24 @@ class RecoveryRecordError(RuntimeError):
 class DesktopRecoveryStore:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve() / "data" / "desktop_recovery"
+        self.reset_trial = self.root.parent / "recovery-backups" / "awaiting-ready.json"
+
+    def request_clean_restart(self, reason: str) -> bool:
+        """同一未恢复故障只消费一次清理。已落盘的请求可在中断后接着执行。"""
+        if (self.root / "clean-restart.json").is_file():
+            return True
+        if self.reset_trial.exists():
+            return False
+        self.write("clean-restart.json", {"reason": reason, "id": uuid.uuid4().hex})
+        return True
+
+    def supervisor_control(self) -> dict[str, Any]:
+        control = self.control()
+        if control["phase"] == "recovering" and control.pop("manual_resume", False):
+            # 人工决定与阶段一起发布；由监督器消费，避免轮询恰好落在两次写入之间。
+            self.reset_trial.unlink(missing_ok=True)
+            self.write("control.json", control)
+        return control
 
     def read(self, name: str) -> dict[str, Any]:
         try:
