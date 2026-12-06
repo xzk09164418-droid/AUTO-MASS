@@ -82,7 +82,6 @@ from .queue_cycle import (
 from .queue_summary import (
     QueueSummaryLedger,
     SummaryWindow,
-    script_outcome,
     send_queue_summary,
 )
 from .ws import MainConnection, Publisher, protocol
@@ -796,14 +795,7 @@ class Task(TaskExecuteBase):
             if result != "blocked":
                 self._summary_ledger.complete(
                     entry.queue_item_id,
-                    entry.script_name,
-                    (
-                        script_outcome(self.task_info.script_list[entry.index])
-                        if result == "success"
-                        else "unfinished"
-                        if result == "skipped"
-                        else result
-                    ),
+                    self.task_info.script_list[entry.index],
                     datetime.now(),
                 )
                 self._observe_cycle_summary(
@@ -833,7 +825,7 @@ class Task(TaskExecuteBase):
         self._summary_ledger.observe(
             specs,
             [
-                (entry.queue_item_id, entry.script_name, min(entry.next_run_at, now))
+                (entry.queue_item_id, min(entry.next_run_at, now))
                 for entry in entries
                 if entry.is_due
                 or entry.script_id in self.task_info.desktop_restart_script_ids
@@ -1570,8 +1562,8 @@ class Task(TaskExecuteBase):
             window = SummaryWindow(
                 self._summary_started, None, frozenset(), ended=datetime.now()
             )
-            for index, script in enumerate(self.task_info.script_list):
-                window.record(str(index), script.name, script_outcome(script))
+            for script in self.task_info.script_list:
+                window.record(script)
             queue_uid = uuid.UUID(self.task_info.queue_id)
             queue = (
                 Config.QueueConfig[queue_uid]
