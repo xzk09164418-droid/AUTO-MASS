@@ -67,7 +67,7 @@ foreach ($identity in $externalPlan.processes) {
     $item = $inventory | Where-Object { $_.ProcessId -eq $identity.pid } | Select-Object -First 1
     if (!$item) { continue }
     $created = ([DateTimeOffset]$item.CreationDate).ToUnixTimeMilliseconds() / 1000.0
-    if ([Math]::Abs($created - [double]$identity.createdAt) -gt 0.01 -or $item.SessionId -ne $identity.sessionId -or $item.SessionId -eq 0 -or $protectedIds -contains [int]$item.ProcessId -or $item.Name -match '^(mumuremote|uuconsolegate)' -or $item.ExecutablePath -eq $launcher) {
+    if ([Math]::Abs($created - [double]$identity.createdAt) -gt 0.01 -or $item.SessionId -ne $identity.sessionId -or $item.SessionId -eq 0 -or $protectedIds -contains [int]$item.ProcessId -or $item.ExecutablePath -eq $launcher) {
         $externalWarnings += ('未结束外部程序（身份不一致或属于保护进程）：' + $identity.caller)
         continue
     }
@@ -86,7 +86,7 @@ foreach ($item in $inventory) {
 do {
     $added = $false
     foreach ($item in $inventory) {
-        if ($protectedIds -contains [int]$item.ProcessId -or $item.Name -match '^(mumuremote|uuconsolegate)' -or $selected.ContainsKey([int]$item.ProcessId)) { continue }
+        if ($protectedIds -contains [int]$item.ProcessId -or $selected.ContainsKey([int]$item.ProcessId)) { continue }
         if ($selected.ContainsKey([int]$item.ParentProcessId)) {
             $parent = $selected[[int]$item.ParentProcessId]
             if ($item.CreationDate -ge $parent.CreationDate) {
