@@ -842,8 +842,8 @@ FocusScope {
     property int dir: 1
     property var memory: ({})               // 部门 key → 上次停留的条目
 
-    NumberAnimation { id: revealAnim; target: view; property: "reveal"; to: 1; duration: 700; easing.type: Easing.OutCubic }
-    NumberAnimation { id: hideAnim; target: view; property: "reveal"; to: 0; duration: 260 }
+    NumberAnimation { id: revealAnim; target: view; property: "reveal"; to: 1; duration: Theme.richMotion ? 700 : 0; easing.type: Easing.OutCubic }
+    NumberAnimation { id: hideAnim; target: view; property: "reveal"; to: 0; duration: Theme.richMotion ? 260 : 0 }
 
     Keys.onPressed: event => {
         if (!opened) return
@@ -1235,10 +1235,18 @@ FocusScope {
     Row {
         visible: !view.isHome && view.liveState === "error"
         x: 1150
-        y: 26
+        y: 6
         z: 5
         spacing: 8
         opacity: view.reveal
+        // 托管和模拟器有独立的空列表，已加载过的页还会保留旧卡片，都没有连接卡上的重试入口。
+        RhineButton {
+            visible: view.d?.key === "scripts" || view.emulatorPage || view.isLive
+            small: true
+            text: "重试"
+            enabled: !!view.api && view.opened
+            onClicked: view.fetchLive(view.d.key)
+        }
         Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             width: 8; height: 8; radius: 4
@@ -1246,6 +1254,9 @@ FocusScope {
         }
         Text {
             text: "后端读取失败：" + view.liveMessage
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, 350)
+            elide: Text.ElideRight
             color: Theme.muted
             font.family: Theme.font
             font.pixelSize: 12

@@ -446,7 +446,9 @@ class BackendSupervisor(QObject):
     @Slot(int, result=str)
     def savePorts(self, backend_port: int) -> str:
         """保存后端端口，下次启动时生效；保留已有的其它实例信息。"""
+        return self._write_port(backend_port)
 
+    def _write_port(self, backend_port: int, *, previous: int | None = None) -> str:
         if not 1024 <= backend_port <= 65535:
             return "端口必须为 1024～65535 的整数"
         target = ROOT_DIR / "config" / "HostInstance.json"
@@ -456,6 +458,9 @@ class BackendSupervisor(QObject):
                 return "实例配置格式异常，未覆盖原文件"
         except (OSError, ValueError) as error:
             return str(error)
+        # 以即将写回的这一份设置为准，探测开始时读到的端口可能已经过时。
+        if previous is not None and stored.get("backendPort", previous) != previous:
+            return ""
         stored.update(
             {
                 "instanceId": stored.get("instanceId") or self._expected_id,
@@ -492,11 +497,9 @@ class BackendSupervisor(QObject):
             return False
         if instance_process_running(ROOT_DIR):
             return False
-        # 如果用户在探测期间另存了端口，不覆盖下一次启动的手动设置。
-        if stored.get("backendPort", previous) == previous:
-            error = self.savePorts(selected)
-            if error:
-                self._append_log(f"[AUTO-MAS] 本次临时切换端口，未修改原配置: {error}")
+        error = self._write_port(selected, previous=previous)
+        if error:
+            self._append_log(f"[AUTO-MAS] 本次临时切换端口，未修改原配置: {error}")
         self._port = selected
         self.portChanged.emit()
         self._append_log(f"[AUTO-MAS] 端口 {previous} 被占用，已自动切换到 {selected}")

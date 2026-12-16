@@ -28,7 +28,18 @@ QtObject {
             if ((spec.key || spec.complete) && (record.live || !host.onlineHome)) {
                 host.keepEditing(record)
                 record.editSection = host.d?.key
-                draft = {record:record, fields:[spec], generation:generation}
+                const fields = [spec]
+                if (spec.clearOnChange) {
+                    // 安装和实例一起保存及回退，切换后不能沿用上一个安装的编号。
+                    Live.eachSpec(record, field => {
+                        if (field.key !== spec.clearOnChange) return
+                        field.v = ""
+                        field.invalid = false
+                        field.dirty = !!field.lastWrite || field.saved !== ""
+                        fields.push(field)
+                    })
+                }
+                draft = {record:record, fields:fields, generation:generation}
                 error = ""
             }
         }

@@ -42,7 +42,14 @@ logger = get_logger("模拟器管理")
 class _EmulatorManager:
     """模拟器实例管理器"""
 
-    async def get_emulator_instance(self, emulator_id: str) -> DeviceBase:
+    async def list_devices(self, emulator_id: str) -> dict[str, str]:
+        """供实例选择和运行前补全共用。只读查询不应修改模拟器设置。"""
+        device = await self.get_emulator_instance(emulator_id, apply_settings=False)
+        return await device.list_devices()
+
+    async def get_emulator_instance(
+        self, emulator_id: str, *, apply_settings: bool = True
+    ) -> DeviceBase:
 
         emulator_uid = uuid.UUID(emulator_id)
 
@@ -52,7 +59,10 @@ class _EmulatorManager:
         if config.get("Info", "Type") in EMULATOR_TYPE_BOOK:
             # 设置模拟器广告, 失败不影响模拟器实例创建, 但要留下原因
             try:
-                if config.get("Info", "Type") in EMULATOR_SPLASH_ADS_PATH_BOOK:
+                if (
+                    apply_settings
+                    and config.get("Info", "Type") in EMULATOR_SPLASH_ADS_PATH_BOOK
+                ):
                     ads_paths = EMULATOR_SPLASH_ADS_PATH_BOOK[
                         config.get("Info", "Type")
                     ]

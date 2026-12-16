@@ -170,7 +170,9 @@ function general(uid, c, ur, i) {
     var emuNames = ["未选择"].concat(emulatorOptions.map(function (o) { return o.label })), emuValues = ["-"].concat(emulatorOptions.map(function (o) { return o.value }))
     if (G.EmulatorId && emuValues.indexOf(G.EmulatorId) < 0) { emuNames.push("已失效的模拟器"); emuValues.push(G.EmulatorId) }
     var emu = B(SD.sel(emuNames, idx(emuValues, G.EmulatorId)), "Game.EmulatorId", emuValues)
-    var emuIndex = W(B(SD.inp(G.EmulatorIndex === "-" ? "" : G.EmulatorIndex, true), "Game.EmulatorIndex"), emu, function (v) { return !!v && v !== "-" })
+    var emuIndex = W(B(SD.inp(G.EmulatorIndex === "-" ? "" : String(G.EmulatorIndex ?? ""), true), "Game.EmulatorIndex"), emu, function (v) { return !!v && v !== "-" })
+    emuIndex.placeholder = "MuMu / 雷电单实例运行时自动填写"
+    emu.clearOnChange = "Game.EmulatorIndex"
     var trackOn = B(SD.tog(S.IfTrackProcess),"Script.IfTrackProcess")
     function tracking() { return !!valueOf(trackOn) }
     return { name: I.Name || "未命名脚本", en: "GENERAL · " + String(i + 1).padStart(2, "0"), live: true, uid: uid, icon: S.ScriptPath || "", src: src,
@@ -228,7 +230,7 @@ function general(uid, c, ur, i) {
             SD.kv("游戏启动", [["随脚本启动游戏", B(SD.tog(G.Enabled), "Game.Enabled"), "Game.Enabled"], ["启动方式", gType, "Game.Type"],
                 ["游戏路径", B(Object.assign(SD.path(G.Path), { browse: "选择文件" }), "Game.Path"), "Game.Path", gameIs("Client")],
                 ["模拟器", emu, "Game.EmulatorId · 在「模拟器管理」中添加", gameIs("Emulator")],
-                ["模拟器实例", [emuIndex, Object.assign(SD.mini(["选择实例"]), {ops:[{workspace:"选择实例",lock:true,when:()=>!!valueOf(emu) && valueOf(emu)!=="-",emulator:emu,index:emuIndex}]})], "Game.EmulatorIndex · 先选择模拟器，再填写实例编号", gameIs("Emulator")],
+                ["模拟器实例", [emuIndex, Object.assign(SD.mini(["选择实例"]), {ops:[{workspace:"选择实例",lock:true,when:()=>!!valueOf(emu) && valueOf(emu)!=="-",emulator:emu,index:emuIndex}]})], "MuMu / 雷电只有一个实例时自动填写编号（通常为 0），多开时请点击「选择实例」。", gameIs("Emulator")],
                 ["协议地址", B(SD.inp(G.URL, true), "Game.URL"), "Game.URL", gameIs("URL")],
                 ["启动参数", B(SD.inp(G.Arguments, true), "Game.Arguments"), "Game.Arguments", gameIs("Client")],
                 ["启动后等待", B(SD.num(G.WaitTime, "秒"), "Game.WaitTime"), "Game.WaitTime", gameIs("Client")],

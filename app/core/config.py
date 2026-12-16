@@ -660,7 +660,17 @@ class AppConfig(GlobalConfig):
         if self.ScriptConfig[uid].is_locked:
             raise RuntimeError(f"脚本 {script_id} 正在运行, 无法更新配置项")
 
-        await self.ScriptConfig[uid].update(data)
+        script = self.ScriptConfig[uid]
+        game = data.get("Game", {})
+        if (
+            isinstance(script, GeneralConfig)
+            and "EmulatorId" in game
+            and game["EmulatorId"] != script.get("Game", "EmulatorId")
+            and "EmulatorIndex" not in game
+        ):
+            # 实例号只在原安装内有效。新安装和明确选中的实例可一次提交。
+            data = {**data, "Game": {**game, "EmulatorIndex": "-"}}
+        await script.update(data)
 
     async def del_script(self, script_id: str) -> None:
         """删除脚本配置"""
@@ -683,7 +693,8 @@ class AppConfig(GlobalConfig):
 
         # 删除脚本相关的队列项
         for queue in self.QueueConfig.values():
-            for key, value in queue.QueueItem.items():
+            # remove 会原地修改迭代顺序，先快照以免跳过相邻的重复项。
+            for key, value in list(queue.QueueItem.items()):
                 if value.get("Info", "ScriptId") == str(uid):
                     await queue.QueueItem.remove(key)
 
@@ -1143,9 +1154,7 @@ class AppConfig(GlobalConfig):
 
         for script in self.ScriptConfig.values():
             if isinstance(script, GeneralConfig):
-                if script.get("Game", "Type") == "Emulator" and script.get(
-                    "Game", "EmulatorId"
-                ) == str(emulator_id):
+                if script.get("Game", "EmulatorId") == str(emulator_uid):
                     if script.is_locked:
                         raise RuntimeError(
                             f"脚本 {script.get('Info', 'Name')} 正在使用此模拟器且被锁定, 无法完成删除"
@@ -1153,7 +1162,7 @@ class AppConfig(GlobalConfig):
                     script_list.append(script)
 
         for script in script_list:
-            await script.set("Game", "EmulatorId", "-")
+            await script.update({"Game": {"EmulatorId": "-", "EmulatorIndex": "-"}})
 
         await self.EmulatorConfig.remove(emulator_uid)
 
@@ -1831,11 +1840,9 @@ class AppConfig(GlobalConfig):
 
         from .emulator_manager import EmulatorManager
 
-        devices = await (
-            await EmulatorManager.get_emulator_instance(emulator_id)
-        ).list_devices()
+        devices = await EmulatorManager.list_devices(emulator_id)
         for index, title in devices.items():
-            data.append({"label": title, "value": index})
+            data.append({"label": title, "value": str(index)})
 
         logger.success("模拟器下拉框信息获取成功")
 

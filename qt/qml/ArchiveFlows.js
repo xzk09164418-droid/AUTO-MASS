@@ -15,14 +15,14 @@ function open(w, kind, op) {
             const rows = r.data
                 .filter(o => o.value !== "-")
                 .map(o => [
-                    o.label,
+                    o.label + "  ·  " + String(o.value),
                     button("选择", () => {
                         if (w.affected()) {
                             w.message("运行中，配置已锁定")
                             return
                         }
                         w.leave()
-                        w.archive.edit(op.index,o.value,true)
+                        w.archive.edit(op.index,String(o.value),true)
                     })
                 ])
             w.page(

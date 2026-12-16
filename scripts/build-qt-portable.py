@@ -8,6 +8,7 @@ import importlib.metadata as metadata
 import json
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -119,6 +120,9 @@ def main():
     parser.add_argument("--python-runtime", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
+        "--release-tag", help="写入便携包清单的发行标签，不修改源码版本"
+    )
+    parser.add_argument(
         "--native-launcher",
         action="store_true",
         help="使用本机 x64 MSVC 和 Windows SDK 构建原生 Qt 启动器",
@@ -130,6 +134,10 @@ def main():
     )
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    if args.release_tag and not re.fullmatch(
+        r"v\d+\.\d+\.\d+(?:-beta\.\d+)?", args.release_tag
+    ):
+        parser.error("发行标签必须为 vX.Y.Z 或 vX.Y.Z-beta.N")
     if sys.version_info[:2] != (3, 12):
         raise RuntimeError("Use the Python 3.12 build environment")
     if args.refresh_startup_cache:
@@ -137,6 +145,7 @@ def main():
             args.output
             or args.python_runtime
             or args.native_launcher
+            or args.release_tag
             or Path(sys.base_prefix) != root / "python"
         ):
             parser.error(
@@ -172,6 +181,7 @@ def main():
         "docs/external-control.md",
         "docs/testing/exit.md",
         "docs/testing/startup.md",
+        "docs/testing/e2e.md",
     }
     target.mkdir(parents=True)
     for name in tracked:
@@ -179,6 +189,8 @@ def main():
             continue
         rel = Path(name)
         if rel.parts[0] not in source_roots and name not in source_files:
+            continue
+        if rel.parts[:2] == ("qt", "tools"):
             continue
         if rel.name == "AGENTS.md" or any(
             p in {"__pycache__", ".agents", "tests", "test"} for p in rel.parts
@@ -202,7 +214,16 @@ def main():
     requirements = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
     ]["dependencies"]
-    pending = list(requirements) + ["PySide6-Essentials==6.9.3", "pip"]
+    # 同步 Qt 实际使用的依赖，例如登录二维码。只从本机构建环境的清单取文件。
+    qt_requirements = (
+        (root / "qt/requirements.txt").read_text(encoding="utf-8").splitlines()
+    )
+    pending = list(requirements) + ["pip"]
+    pending.extend(
+        line.strip()
+        for line in qt_requirements
+        if line.strip() and not line.lstrip().startswith("#")
+    )
     seen = {}
     while pending:
         req = Requirement(pending.pop())
@@ -310,11 +331,15 @@ def main():
         "packages": {n: packages[n].version for n in sorted(seen)},
         "userConfigurationIncluded": False,
     }
+    if args.release_tag:
+        manifest["releaseTag"] = args.release_tag
     (target / "PACKAGE-MANIFEST.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
     (target / "START-HERE.txt").write_text(
-        "AUTO-MASS 0.1.0 Qt / Windows x64\n\nExtract the complete directory to a writable location, then run AUTO-MAS.exe.\nPython 3.12, Qt Essentials and backend production dependencies are included.\nNo Node.js installation is required. Optional Qt 3D enhancement is not included.\nNo user configuration, login credentials, logs or recovery state is included.\nWindows RDP and .NET Framework are OS components; external scripts and games are not included.\nApplication exit was tested on Windows with local probe queues, with and without a child desktop. See docs/testing/exit.md for timings and limitations.\nClosing the Qt window keeps the tray and backend running. Use the tray menu for complete shutdown.\nSource and license: https://github.com/xzk09164418-droid/AUTO-MASS\n",
+        f"AUTO-MASS {args.release_tag or manifest['sourceCommit'][:9]} Qt / Windows x64\n\n"
+        "完整解压到可写目录，双击 AUTO-MAS.exe。关闭窗口后任务在托盘继续运行，结束程序请在托盘选择「完全退出」。\n\n"
+        "Extract the complete directory to a writable location, then run AUTO-MAS.exe.\nPython 3.12, Qt Essentials and backend production dependencies are included.\nNo Node.js installation is required. Optional Qt 3D enhancement is not included.\nNo user configuration, login credentials, logs or recovery state is included.\nWindows RDP and .NET Framework are OS components; external scripts and games are not included.\nApplication exit was tested on Windows with local probe queues, with and without a child desktop. See docs/testing/exit.md for timings and limitations.\nClosing the Qt window keeps the tray and backend running. Use the tray menu for complete shutdown.\nSource and license: https://github.com/xzk09164418-droid/AUTO-MASS\n",
         encoding="utf-8",
     )
     print(json.dumps({"directory": str(target), "packages": len(seen)}))

@@ -130,7 +130,7 @@ Item {
         objectName: "emulatorSearchResults"
         code: "EMUL  /  SEARCH"
         title: manager.online ? "搜索到的模拟器" : "搜索结果（演示）"
-        note: "共 " + manager.results.length + " 个"
+        note: "找到 " + manager.results.length + " 个安装路径，请在「托管管理 → 游戏」中选择要使用的模拟器。"
         serial: "X-003  ·  SCAN"
         width: Math.min(820, parent.width - 40)
         height: Math.min(640, parent.height - 40)

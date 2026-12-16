@@ -1,5 +1,23 @@
 # Qt 客户端测试工具
 
+## 隔离自检
+
+六个 `selftest_*.py` 保留原调用参数，统一转到源码仓库的 `tests/run.py`。保存测试不连接运行中的后端。每项以断言和退出码判断结果，截图只包含样本数据。增强模式要求 Windows、Direct3D 11 和已安装的 Qt Quick 3D，缺少该可选组件时会明确跳过。
+
+```powershell
+$python = ".\python\python.exe"
+& $python -I -B -X utf8 qt\tools\selftest_save.py .
+& $python -I -B -X utf8 qt\tools\selftest_section.py . dist\test-shots
+& $python -I -B -X utf8 qt\tools\selftest_chain.py . dist\test-shots 2
+& $python -I -B -X utf8 qt\tools\selftest_array.py . dist\test-shots
+& $python -I -B -X utf8 qt\tools\selftest_preload.py . move
+& $python -I -B -X utf8 qt\tools\selftest_stall.py . 300 1 enhanced
+```
+
+`chain` 的入口序号从 1 开始，需选择存在多个条目的页面。`stall` 接受从窗口打开开始的延迟毫秒数、从 0 开始的入口序号和动态效果。入口尚未显示时，等可点击后再计量。`preload` 的 `move` 仅向临时测试窗口发送鼠标事件。
+
+全部用例见[回归测试](../../tests/README.md)。
+
 ## 性能（`perf_qt.py`）
 
 启动 Qt 客户端（不连后端），跑完启动动画并停在一级索引，采样：

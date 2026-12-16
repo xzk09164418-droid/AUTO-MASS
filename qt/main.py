@@ -278,6 +278,11 @@ def main() -> int:
     )
     from automas_qt.exeicon import ExeIconCache
 
+    # QML 创建窗口前注册 Qt Quick 包装类型。事后再包装已缓存的 QWindow
+    # 可能仍得到不支持 grabWindow 的基类。正常启动不预载测试依赖。
+    if args.capture:
+        from PySide6.QtQuick import QQuickWindow
+
     motion = args.motion or saved_motion()
     # 增强挡位：后台线程先把 3D 相关 DLL 映射进来，之后预加载 3D 阵列时主线程不再为读盘卡顿
     if motion == "enhanced":
@@ -476,15 +481,16 @@ def main() -> int:
     app.aboutToQuit.connect(backend.shutdown)
 
     if args.capture:
-        import shiboken6
-        from PySide6.QtQuick import QQuickWindow
-
-        quick_window = shiboken6.wrapInstance(shiboken6.getCppPointer(window)[0], QQuickWindow)
-
         def capture() -> None:
             try:
-                quick_window.grabWindow().save(str(args.capture))
-            finally:
+                if not isinstance(window, QQuickWindow):
+                    raise RuntimeError("无法获取 Qt Quick 窗口")
+                if not window.grabWindow().save(str(args.capture)):
+                    raise RuntimeError("无法保存窗口截图")
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"截图失败，{error}", file=sys.stderr, flush=True)
+                app.exit(1)
+            else:
                 app.quit()
 
         QTimer.singleShot(abs(args.after), capture)

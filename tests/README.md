@@ -1,15 +1,27 @@
 # Windows 本地回归测试
 
-使用已安装项目依赖及 Qt 的 Python 3.12。若使用随程序提供的运行时，在仓库根目录运行以下命令。
+在源码目录运行，需要 Python 3.12、后端依赖及 PySide6。下方使用本地便携解释器，也可将路径换成已安装这些依赖的 `.venv\Scripts\python.exe`。
 
 ```powershell
 .\python\python.exe -I -B -X utf8 tests\run.py
+.\python\python.exe -I -B -X utf8 tests\run.py --suite backend --suite flow
+.\python\python.exe -I -B -X utf8 tests\run.py --repeat 3 --shots dist\test-shots
 ```
 
-入口在临时工作目录中运行测试。Qt 使用离屏模式，C# 测试使用 Windows 自带的 x64 .NET Framework 编译器。缺少此编译器时，对应测试显示为跳过。
+| 测试组 | 可观察的结果 |
+| --- | --- |
+| `core` | 后端重试、托盘、桌面分身的借用与释放、任务恢复、退出保存、回执超时和历史隐私 |
+| `backend` | 真实 HTTP 路由读写临时配置及数据库。覆盖托管、用户、模拟器绑定、实例互斥、队列执行与停止、签到、活动、历史、通知、外部控制及备份 |
+| `qt` | 点击全部入口、滚轮、快捷键、换页、快速返回、确认弹窗、关闭及托盘重开，另测端口冲突与分身提示倒计时 |
+| `flow` | Qt 表单经正式请求序列化进入 FastAPI，核验实际保存、回读、回退、失败重试、过期响应、分身弹窗的手动选择与最小化、队列运行中的编辑锁 |
+| `enhanced` | Windows Direct3D 11 实际绘制 3D 阵列，检查模型区、预加载、选中和详情页 |
 
-- `test_bugfix_regression.py` 覆盖队列、桌面恢复、外部借用、托盘和本地接口访问控制。
-- `test_child_session_runtime.py` 使用模拟回执核对关闭时限，并编译运行 `ChildSessionRuntimeTests.cs`，验证重入连接、并发请求和登录与桌面就绪之间的先后关系。
-- `test_runtime_persistence.py` 验证原子替换失败后的原文件、取消保存、历史日志发布和队列快照的隐私字段。
+每组、每轮均创建单独的目录和子进程。临时配置、日志、历史及数据库在进程退出后清理。只有指定 `--shots` 才会保留截图，重复运行时同名截图保留最后一轮。不要直接从实际安装目录调用某个测试模块，统一走 `tests/run.py`。
 
-测试使用临时样本，不会主动建立、注销 Windows 子会话或执行真实游戏任务。高负载实测另见[启动与交互](../docs/testing/startup.md)和[退出与显示设备](../docs/testing/exit.md)。
+界面操作由 Qt 测试事件驱动。增强模式用不接收焦点的屏幕外原生窗口。缺少 Qt Quick 3D 时跳过增强组，缺少系统 x64 .NET Framework 编译器时跳过 C# 编译测试。请检查输出中的 `skipped` 及进程退出码。
+
+模拟队列使用实际调度器和临时账号，只替换外部用户任务、登录、通知等系统操作。测试不会登录真实游戏、建立或注销实际分身，也不发送通知。测试方法见[界面与后端联调](../docs/testing/e2e.md)。完整进程性能另见[启动](../docs/testing/startup.md)和[退出](../docs/testing/exit.md)。
+
+## 验证发行产物
+
+对已在本机构建的 ZIP，可单独运行 [`verify_portable.py`](verify_portable.py)。这会从新的临时路径实际执行包内文件，并校验当前 Git 提交及校验和。操作见[便携包说明](../docs/QT-PORTABLE.md#发行前从-zip-复验)。

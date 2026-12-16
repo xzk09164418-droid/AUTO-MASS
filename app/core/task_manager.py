@@ -107,11 +107,19 @@ class _ManagerBuildContext:
     emulator_key: str | None
     reservations: "_ScriptTaskReservations"
 
+    def reserve_emulator(self, emulator_id: str, index: str) -> bool:
+        # 自动识别发生在调度后。用同一所有者补占实例，与手动选中的任务互斥并一起释放。
+        return self.reservations.try_acquire(
+            self.script_uid, self.reservation_owner, emulator_key=f"{emulator_id}:{index}"
+        )
+
 
 _MANAGER_BOOK: dict[
     type, Callable[[ScriptItem, _ManagerBuildContext], TaskExecuteBase]
 ] = {
-    GeneralConfig: lambda script_item, _ctx: task.GeneralManager(script_item),
+    GeneralConfig: lambda script_item, ctx: task.GeneralManager(
+        script_item, reserve_emulator=ctx.reserve_emulator
+    ),
 }
 
 logger = get_logger("业务调度")
@@ -229,7 +237,7 @@ def _emulator_key(script_config: object) -> str | None:
         index = script_config.get("Game", "EmulatorIndex")
     else:
         return None
-    if str(emulator_id or "") in ("", "-") or str(index or "") in ("", "-"):
+    if emulator_id in (None, "", "-") or index in (None, "", "-"):
         return None
     return f"{emulator_id}:{index}"
 
@@ -283,7 +291,8 @@ class TaskInfo(TaskItem):
         self._replay_active.pop(script.script_id, None)
         script.user_list = []
         script.current_index = -1
-        script.status = "等待"
+        # 普通和循环队列均已取得资源并开始执行，清空上一轮用户时不能退回等待。
+        script.status = "运行"
 
     def on_status_changed(
         self, item: UserItem | ScriptItem, previous: str | None, status: str

@@ -228,7 +228,9 @@ Item {
         shown = page
         blockCount = page.blocks.length
     }
-    onPageChanged: Qt.callLater(refresh)
+    // 和页面一起销毁，避免刚导入就退回托盘时刷新已卸载的控件。
+    Timer { id: refreshPage; interval: 0; onTriggered: panel.refresh() }
+    onPageChanged: refreshPage.restart()
     // 数据块内容在原对象上改动后（如队列项表格换窗口），整页重建
     // 当前页里可滚动的表格（没有则为 null）；鼠标是否在档案卡上
     property Item scrollTable: null
@@ -603,7 +605,8 @@ Item {
             Field {
                 fieldSpec: ctl.spec
                 echoMode: ctl.spec.secret ? TextInput.Password : TextInput.Normal
-                text: { if (ctl.spec.complete) panel.edits; return ctl.spec.v }
+                placeholderText: ctl.spec.placeholder || ""
+                text: { if (ctl.spec.complete || ctl.spec.key === "Game.EmulatorIndex") panel.edits; return ctl.spec.v }
                 mono: ctl.spec.mono
             }
         }
@@ -634,6 +637,7 @@ Item {
             id: powerSelect
             CardPowerSelect {
                 card: panel
+                objectName: "select:" + (ctl.spec.key || "")
                 options: ctl.spec.opts
                 selectedIndex: { panel.edits; return ctl.spec.v }
                 onPicked: index => {
@@ -646,6 +650,7 @@ Item {
             id: cSel
             CardPowerSelect {
                 card: panel
+                objectName: "select:" + (ctl.spec.key || "")
                 options: ctl.spec.opts
                 selectedIndex: { panel.edits; return ctl.spec.v }
                 minWidth: 110

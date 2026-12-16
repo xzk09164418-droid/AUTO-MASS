@@ -215,7 +215,7 @@ Item {
         }
     }
     Text {
-        visible: shelf.sortableMode && !shelf.filtered.length && !shelf.stack.length
+        visible: shelf.sortableMode && shelf.ready && !shelf.filtered.length && !shelf.stack.length
         x: 256; y: 720; text: shelf.query ? "没有匹配的脚本" : "暂无脚本"
         color: Theme.muted; font.family: Theme.font
     }

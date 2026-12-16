@@ -23,7 +23,10 @@ class WindowsStartupManager:
                 raise RuntimeError(result.stderr or result.stdout)
 
     async def _create_task(self) -> None:
-        current_user = getpass.getuser()
+        from html import escape
+
+        current_user = escape(getpass.getuser())
+        executable = escape(str(Path.cwd() / "AUTO-MAS.exe"))
         current_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         xml_content = f"""<?xml version="1.0" encoding="UTF-16"?>
             <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -66,7 +69,7 @@ class WindowsStartupManager:
                 </Settings>
                 <Actions Context="Author">
                     <Exec>
-                        <Command>{Path.cwd() / "AUTO-MAS.exe"}</Command>
+                        <Command>{executable}</Command>
                         <Arguments>--auto-start</Arguments>
                     </Exec>
                 </Actions>
@@ -95,7 +98,20 @@ class WindowsStartupManager:
                 Path(xml_file).unlink()
 
     async def is_enabled(self) -> bool:
+        """首次解压启动时，不能把其他安装注册的同名自启任务删掉。"""
         result = await ProcessRunner.run_process(
-            "schtasks", "/query", "/tn", self._task_name
+            "schtasks", "/query", "/tn", self._task_name, "/xml"
         )
-        return result.returncode == 0
+        if result.returncode != 0:
+            return False
+        from xml.etree import ElementTree
+
+        try:
+            task = ElementTree.fromstring(result.stdout)
+        except ElementTree.ParseError:
+            return False
+        actions = task.findall("./{*}Actions/*")
+        if len(actions) != 1 or actions[0].tag.split("}")[-1] != "Exec":
+            return False
+        command = (actions[0].findtext("{*}Command") or "").strip().strip('"')
+        return Path(command) == Path.cwd() / "AUTO-MAS.exe"
