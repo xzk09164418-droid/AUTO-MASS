@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import threading
+from importlib import import_module
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
-from websockets.exceptions import ConnectionClosed, WebSocketException
-from websockets.sync.client import ClientConnection, connect
+
+if TYPE_CHECKING:
+    from websockets.sync.client import ClientConnection
 
 
 class BackendEvents(QObject):
@@ -25,6 +28,18 @@ class BackendEvents(QObject):
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @staticmethod
+    def prepare() -> None:
+        """趁分身正在登录加载消息通道依赖，仍由健康检查通过后发起连接。"""
+        def load() -> None:
+            try:
+                import_module("websockets.sync.client")
+            except (ImportError, OSError):
+                # 实际连接时仍按正常流程导入。
+                pass
+
+        threading.Thread(target=load, name="qt-prepare-events", daemon=True).start()
+
     def _emit(self, signal, *args) -> None:
         try:
             signal.emit(*args)
@@ -38,6 +53,9 @@ class BackendEvents(QObject):
         cancelled = self._cancel = threading.Event()
 
         def receive() -> None:
+            from websockets.exceptions import ConnectionClosed, WebSocketException
+            from websockets.sync.client import connect
+
             code = 1006
             channel = None
             try:

@@ -1,11 +1,10 @@
 """外部控制 HTTP 适配层；所有调度和持久化规则交给应用服务。"""
 
-import ipaddress
 import uuid
-from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 
+from app.api.local_guard import require_local
 from app.core import Config
 from app.core.external_holds import external_holds
 from app.models.schema import (
@@ -20,27 +19,6 @@ from app.models.schema import (
 from app.utils import get_logger
 
 logger = get_logger("外部控制 API")
-
-
-def require_local(request: Request) -> None:
-    """不信任转发头；同时阻止远程网页借助本机浏览器提交管理操作。"""
-    try:
-        if (
-            not request.client
-            or not ipaddress.ip_address(request.client.host).is_loopback
-        ):
-            raise ValueError
-        origin = request.headers.get("origin")
-        if origin and urlsplit(origin).hostname not in (
-            "127.0.0.1",
-            "localhost",
-            "::1",
-        ):
-            raise ValueError
-    except ValueError:
-        raise HTTPException(
-            status_code=403, detail="外部控制接口仅接受本机调用"
-        ) from None
 
 
 router = APIRouter(

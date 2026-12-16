@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -32,7 +33,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
-from typing import Any
+from typing import Any, Callable
 
 import json5
 import tomli_w
@@ -118,8 +119,8 @@ _ALIASES: dict[str, str] = {
     ".yml": ".yaml",
 }
 
-# 进程内串行锁, 避免并发竞争写
-_WRITE_LOCK = threading.Lock()
+# 同一路径串行比较和替换，其他配置不必排队等待一个慢文件的 fsync。
+_WRITE_LOCKS = tuple(threading.Lock() for _ in range(32))
 
 # 删除重试: 任务收尾复原紧跟脚本进程结束, 等被占用的句柄释放
 _RMTREE_RETRIES = 5
@@ -543,34 +544,94 @@ def recover_native_config(
     return result
 
 
-def atomic_write(path: Path, data: bytes) -> None:
+async def finish_write(writer: Callable, *args, **kwargs) -> None:
+    """不阻塞事件循环，取消时等已提交的写入结束再释放调用方的保存锁。"""
+    pending = asyncio.create_task(asyncio.to_thread(writer, *args, **kwargs))
+    cancelled = False
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    pending.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+def atomic_write(
+    path: Path, data: bytes, *, skip_unchanged: bool = False, durable: bool = True
+) -> None:
     """
-    原子写, 写同目录固定名临时文件, fsync 后 replace 覆盖
+    同目录独占临时文件，写完后原子替换。不同进程不会共用临时文件。
 
     Args:
         path: 目标文件路径
         data: 待写入的字节内容
+        skip_unchanged: 仅在允许保留原时间戳时跳过相同内容
+        durable: 配置默认等待刷盘，短期跨进程通知可以只要求完整可见
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    with _WRITE_LOCK:
-        try:
-            tmp_path.write_bytes(data)
-            # 数据落盘
-            with tmp_path.open("rb+") as fh:
-                fh.flush()
-                os.fsync(fh.fileno())
-            # 原子替换
-            tmp_path.replace(path)
-            # 目录项落盘, 仅在 Linux 下有效
+    with _WRITE_LOCKS[hash(path) % len(_WRITE_LOCKS)]:
+        if skip_unchanged:
             with suppress(OSError):
-                with path.parent.open("rb") as dfh:
-                    dfh.flush()
-                    os.fsync(dfh.fileno())
+                if path.stat().st_size == len(data) and path.read_bytes() == data:
+                    return
+        temporary = stage_write(path, data, durable=durable)
+        try:
+            replace_staged(temporary, path, durable=durable)
         except BaseException:
-            # 失败清理残留临时文件
-            tmp_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
             raise
+
+
+def stage_write(path: Path, data: bytes, *, durable: bool = True) -> Path:
+    """在目标目录写好独占临时文件，调用方负责提交或删除。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".mas-{os.urandom(12).hex()}.tmp")
+    stream = tmp_path.open("xb")
+    try:
+        with stream:
+            stream.write(data)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        return tmp_path
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def replace_staged(temporary: Path, path: Path, *, durable: bool = True) -> None:
+    """原子提交已写完的同目录文件。"""
+    # 登录高峰时 Windows 可能短暂占用刚写入的文件。只重试原子
+    # 替换，不重复序列化、不改权限，持续失败仍向调用方报告。
+    for delay in (0, 0.002, 0.005, 0.012, 0.027, 0.055, 0.1, 0.15, 0.25, 0.4):
+        if delay:
+            # 不同进程和周期性读者可能在同一系统时钟节拍醒来，错开重试。
+            sleep(delay * (1 + os.urandom(1)[0] / 1024))
+        try:
+            temporary.replace(path)
+            break
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            if not delay:
+                attributes = 0
+                with suppress(OSError):
+                    attributes = getattr(path.stat(), "st_file_attributes", 0)
+                if attributes & (stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_DIRECTORY):
+                    raise
+            last_error = error
+    else:
+        raise last_error
+    if durable and os.name != "nt":
+        with suppress(OSError):
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 def read_file(
@@ -691,6 +752,7 @@ def write_file(
     *,
     encoding: str = "utf-8",
     format: str | None = None,
+    skip_unchanged: bool = False,
 ) -> None:
     """
     按后缀原子写入, 传 ``format`` 可强制改用指定后缀的序列化器
@@ -704,15 +766,16 @@ def write_file(
         payload: 已知格式为待写的 ``dict``; 未知格式须为 ``str``
         encoding: 写盘编码, 默认 ``utf-8``
         format: 强制使用的序列化器后缀 (含点), 忽略 ``path`` 实际后缀; 默认 ``None`` 按后缀推断
+        skip_unchanged: 对内容未变的自有配置保留原文件，外部脚本配置默认仍写入
     """
     _suffix = (format or path.suffix).lower()
     codec = _CODECS.get(_ALIASES.get(_suffix, _suffix))
     if codec is not None:
-        atomic_write(path, codec[0](payload, encoding))
+        atomic_write(path, codec[0](payload, encoding), skip_unchanged=skip_unchanged)
         return
     if not isinstance(payload, str):
         raise ValueError(f"不支持的配置文件格式 `{_suffix}`，且内容非字符串")
-    atomic_write(path, payload.encode(encoding))
+    atomic_write(path, payload.encode(encoding), skip_unchanged=skip_unchanged)
 
 
 def migrate_legacy_dir(old_path: Path, new_path: Path) -> bool:

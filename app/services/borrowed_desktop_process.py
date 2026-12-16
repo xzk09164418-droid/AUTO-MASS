@@ -28,8 +28,6 @@ class BorrowedDesktopProcess:
     def _validate(self, process: psutil.Process) -> None:
         if get_process_session_id(process.pid) != self.session_id:
             raise ValueError("外部进程已改变会话")
-        if process.name().lower().startswith(("mumuremote", "uuconsolegate")):
-            raise ValueError("UU 远程组件不能纳入借用回收")
 
     def collect(self) -> None:
         for process in tuple(self.processes.values()):

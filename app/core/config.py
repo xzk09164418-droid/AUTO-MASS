@@ -41,14 +41,15 @@ from typing import (
     Optional,
 )
 
-import httpx
 import truststore
 
 # 仅用于类型标注的顶层依赖移到 TYPE_CHECKING，避免启动导入开销
 if TYPE_CHECKING:
+    import httpx
     import uvicorn
     from jinja2 import Environment
 
+    from app.core.general_history import GeneralLogBody
     from app.models.ConfigBase import ConfigBase
     from app.utils.config_restore import ConfigRestorePool, ConfigRestoreService
 
@@ -72,7 +73,7 @@ from app.utils.constants import (
     UTC4,
     UTC8,
 )
-from app.utils.io import force_rmtree, write_file
+from app.utils.io import finish_write, force_rmtree, write_file
 from app.utils.paths import SOURCE_ROOT
 from app.utils.platform import IS_WINDOWS
 
@@ -253,6 +254,9 @@ class AppConfig(GlobalConfig):
         """惰性初始化 Git 仓库，避免启动时导入 GitPython。"""
         if not self._repo_initialized:
             self._repo_initialized = True
+            # 便携包不附带仓库，查询本地版本无需导入 GitPython 或启动 git。
+            if not (SOURCE_ROOT / ".git").exists():
+                return None
             if (Path.cwd() / "environment/git/bin/git.exe").exists():
                 os.environ["GIT_PYTHON_GIT_EXECUTABLE"] = str(
                     Path.cwd() / "environment/git/bin/git.exe"
@@ -271,14 +275,31 @@ class AppConfig(GlobalConfig):
     async def init_config(self) -> None:
         """初始化配置管理"""
 
+        trace = os.getenv("AUTO_MAS_STARTUP_TRACE") == "1"
+        last = time.perf_counter()
+
+        def mark(step: str) -> None:
+            nonlocal last
+            if trace:
+                now = time.perf_counter()
+                logger.info(f"[startup] config-{step} {(now - last) * 1000:.1f} ms")
+                last = now
+
         await asyncio.to_thread(retain_general_scripts, self.config_path)
+        mark("retain")
         await self.check_data()
+        mark("database")
 
         await self.connect(self.config_path / "Config.json")
+        mark("main")
         await self.EmulatorConfig.connect(self.config_path / "EmulatorConfig.json")
+        mark("emulators")
         await self.ScriptConfig.connect(self.config_path / "ScriptConfig.json")
+        mark("scripts")
         await self.QueueConfig.connect(self.config_path / "QueueConfig.json")
+        mark("queues")
         await self.ToolsConfig.connect(self.config_path / "ToolsConfig.json")
+        mark("tools")
 
         # 游戏社区：连接账号组 MultipleConfig
         await self.ToolsConfig.GameSign_Accounts.connect(
@@ -292,6 +313,7 @@ class AppConfig(GlobalConfig):
             result_date=today,
         )
         self._game_sign_result_date = today
+        mark("accounts")
 
         from app.services import System
 
@@ -311,6 +333,7 @@ class AppConfig(GlobalConfig):
 
         self_start_task.add_done_callback(_self_start_done)
         await System.set_Sleep(self.get("Function", "IfAllowSleep"))
+        mark("system")
 
         self.loop = asyncio.get_running_loop()
 
@@ -550,7 +573,6 @@ class AppConfig(GlobalConfig):
 
             repo = self._get_repo()
             if repo is None:
-                logger.warning("Git仓库不可用，返回默认版本信息")
                 return True, "unknown", "unknown"
 
             # 获取当前 commit
@@ -1680,11 +1702,13 @@ class AppConfig(GlobalConfig):
             )
 
     @property
-    def proxy(self) -> Optional[httpx.Proxy]:
+    def proxy(self) -> Optional["httpx.Proxy"]:
         """获取代理设置，返回适用于 httpx 的代理对象"""
         proxy_addr = normalize_proxy_address(self.get("Update", "ProxyAddress"))
         if not proxy_addr:
             return None
+
+        import httpx
 
         try:
             logger.info(f"使用代理: {proxy_addr}")
@@ -1850,14 +1874,20 @@ class AppConfig(GlobalConfig):
         )
 
     async def save_general_log(
-        self, log_path: Path, logs: list, general_result: str
-    ) -> None:
+        self,
+        log_path: Path,
+        logs: list[str],
+        general_result: str,
+        *,
+        prepared: "GeneralLogBody | None" = None,
+    ) -> dict[str, str]:
         """
         保存通用日志并生成对应统计数据
 
         :param log_path: 日志文件保存路径
         :param logs: 日志内容列表
         :param general_result: 待保存的日志结果信息
+        :param prepared: 监看结束后提前写好的正文（若有）
         """
 
         logger.info(
@@ -1866,26 +1896,28 @@ class AppConfig(GlobalConfig):
 
         data: Dict[str, str] = {"general_result": general_result}
 
-        # 保存日志
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.with_suffix(".log").write_text("".join(logs), encoding="utf-8")
-        log_path.with_suffix(".json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8"
-        )
+        from app.core.general_history import publish_general_log
+
+        await finish_write(publish_general_log, log_path, tuple(logs), data, prepared)
 
         logger.success(f"通用日志统计完成, 日志路径: {log_path.with_suffix('.log')}")
+        return data
 
-    async def merge_statistic_info(self, statistic_path_list: List[Path]) -> dict:
-        """
-        合并指定数据统计信息文件
+    async def merge_statistic_info(
+        self,
+        statistic_path_list: List[Path],
+        *,
+        written: dict[Path, dict[str, str]] | None = None,
+    ) -> dict:
+        """刚落盘的通用日志按原路径顺序统计，历史查询在后台读取磁盘。"""
+        if written is not None:
+            return self._merge_statistics(statistic_path_list, written)
+        return await asyncio.to_thread(self._merge_statistics, statistic_path_list, None)
 
-        Args:
-            statistic_path_list (List[Path]): 数据统计信息文件列表
-
-        Returns:
-            dict: 合并后的数据统计信息
-        """
-
+    @staticmethod
+    def _merge_statistics(
+        statistic_path_list: List[Path], written: dict[Path, dict[str, str]] | None
+    ) -> dict:
         data: Dict[str, Any] = {"index": {}}
         hsr_success_results = {
             "HSR 任务结束",
@@ -1928,7 +1960,10 @@ class AppConfig(GlobalConfig):
 
         for json_file in statistic_path_list:
             try:
-                single_data = json.loads(json_file.read_text(encoding="utf-8"))
+                single_data = (
+                    written[json_file] if written is not None
+                    else json.loads(json_file.read_text(encoding="utf-8"))
+                )
             except Exception as e:
                 logger.warning(
                     f"无法解析文件 {json_file}, 错误信息: {type(e).__name__}: {str(e)}"
@@ -2040,7 +2075,9 @@ class AppConfig(GlobalConfig):
         logger.info(
             f"开始搜索历史记录, 合并模式: {mode}, 日期范围: {start_date} 至 {end_date}"
         )
+        return await asyncio.to_thread(self._history_index, mode, start_date, end_date)
 
+    def _history_index(self, mode: str, start_date: date, end_date: date) -> dict:
         history_dict = {}
 
         for date_folder in self.history_path.iterdir():

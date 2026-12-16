@@ -61,16 +61,8 @@ Item {
     }
 
     // 切到条目 k：d 为方向（+1 向下 / -1 向上），按方向走最近的一圈；点击的槽位直接作为落点。
-    // 每次切换排进队列，一步走完（基本到位）再走下一步：
-    //   · 普通一步：快速贴靠（指数逼近，不回弹）；
-    //   · 越过首尾的一步：只有它是队列里最后一步时，才用非线性减速 + 末尾小回弹（类 iOS），
-    //     连续滚动途中越过首尾的那步和普通一步一样，不打断节奏；
-    //   · 积压时加快贴靠；滚轮入口限制同时在途的切换数。
+    // pos 立即跟随选择。后续输入从画面当前的位置接续，不必逐步回放滚轮事件。
     property int pickedSlot: -10000
-    property var queue: []                  // 待走的绝对槽位
-    property real dest: 0                   // 正在走的这一步的落点
-    property bool stepping: false
-    property bool bouncing: false
     function goTo(k, d) {
         let m
         if (pickedSlot !== -10000 && wrap(pickedSlot) === k) m = pickedSlot
@@ -83,49 +75,22 @@ Item {
         pickedSlot = -10000
         target = k
         if (m === pos) return
+        const crossing = count > 1 && Math.floor(pos / count) !== Math.floor(m / count)
+        travel.stop()
         pos = m
         poke()
-        if (intro < 1 && introTarget === 1) { queue = []; stepping = false; bounceAnim.stop(); bouncing = false; dest = m; cur = m; return }   // 入场途中直接对位
         hovered = -10000
-        const q = queue.slice(); q.push(m); queue = q
-        // 正在回弹时又来了新的一步：回弹那步不再是最后一步，改为普通贴靠接着走
-        if (bouncing) { bounceAnim.stop(); bouncing = false }
-        if (!stepping) nextStep()
-    }
-    function nextStep() {
-        if (!queue.length) { stepping = false; return }
-        const from = dest, m = queue[0]
-        queue = queue.slice(1)
-        dest = m
-        stepping = true
+        if (!Theme.richMotion) { cur = m; return }
         pull(m)
-        const n = Math.max(1, count)
-        const crossing = n > 1 && Math.floor(from / n) !== Math.floor(m / n)
-        if (crossing && queue.length === 0) {
-            bouncing = true
-            bounceAnim.stop()
-            bounceAnim.from = cur
-            bounceAnim.to = m
-            bounceAnim.duration = Theme.richMotion ? 560 : 240
-            bounceAnim.easing.type = Theme.richMotion ? Easing.OutBack : Easing.OutCubic
-            bounceAnim.start()
-        }
+        travel.from = cur
+        travel.to = m
+        travel.duration = crossing ? 560 : 350
+        travel.easing.type = crossing ? Easing.OutBack : Easing.OutCubic
+        travel.start()
     }
-    NumberAnimation { id: bounceAnim; target: chain; property: "cur"; easing.overshoot: 0.9
-        onFinished: if (chain.bouncing) { chain.bouncing = false; chain.cur = chain.dest; chain.nextStep() } }
-    FrameAnimation {
-        running: chain.visible && chain.stepping && !chain.bouncing
-        onTriggered: {
-            const dt = Math.min(0.05, frameTime)
-            // 每秒剩余比例：普通 0.0008（约 0.35 秒到位，与上一版相同）；积压时更快
-            const rate = chain.queue.length >= 2 ? 1e-7 : 0.0008
-            chain.cur += (chain.dest - chain.cur) * (1 - Math.pow(rate, dt))
-            const near = Math.abs(chain.dest - chain.cur) < (chain.queue.length ? 0.08 : 0.0005)
-            if (near) { if (!chain.queue.length) chain.cur = chain.dest; chain.nextStep() }
-        }
-    }
+    NumberAnimation { id: travel; target: chain; property: "cur"; easing.overshoot: 0.9 }
     // 滑动期间不响应悬停：卡带在指针下移动时不再反复抬起 / 落下，与滚轮动画冲突
-    readonly property bool sliding: stepping || Math.abs(cur - pos) > 0.02
+    readonly property bool sliding: travel.running
 
     // 档案抽出：选中的卡带先抬起、向镜头靠近并转正，再随串归位
     property int pullK: -10000
@@ -166,18 +131,25 @@ Item {
     readonly property int before: 6
     readonly property int after: 8
 
-    function open(list, n, t) {
+    function open(list, n, t, returning) {
+        const resuming = returning && deptN === n && intro > 0 && introTarget === 0
         deptN = n
         items = list
+        if (resuming) {
+            introTarget = 1
+            if (target !== t) goTo(t,t > target ? 1 : -1)
+            else if (cur !== pos) { travel.from = cur; travel.to = pos; travel.restart() }
+            return
+        }
         intro = 0
         target = t || 0
-        queue = []; stepping = false; bouncing = false; bounceAnim.stop()
+        travel.stop()
+        pickedSlot = -10000
         pos = target
-        dest = target
         cur = target
         introTarget = 1
     }
-    function close() { introTarget = 0; breathGoal = 0; idleTimer.stop(); queue = []; stepping = false; bounceAnim.stop(); bouncing = false }
+    function close() { introTarget = 0; breathGoal = 0; idleTimer.stop(); travel.stop(); pullAnim.stop(); pullP = 0 }
 
     // 曲线：s 为相对选中位置的槽位
     function place(s) {
@@ -229,7 +201,6 @@ Item {
             // 绝对槽位：以当前位置为基准向两侧展开；k 为实际条目
             readonly property int m: Math.floor(chain.cur) - chain.before + index
             readonly property int k: chain.wrap(m)
-            readonly property bool real: true
             readonly property real s: m - chain.cur + 9 * (1 - chain.intro)
             property real lift: hot ? 1 : 0
             Behavior on lift { enabled: Theme.richMotion; NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -265,7 +236,7 @@ Item {
                     shelf: chain.shelf
                     record: chain.items[cas.k] || null
                     anchors.fill: parent
-                    enabled: cas.real && cas.fade > 0.3
+                    enabled: chain.introTarget === 1
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onContainsMouseChanged: if (!chain.sliding) chain.hovered = containsMouse ? cas.m : (chain.hovered === cas.m ? -10000 : chain.hovered)

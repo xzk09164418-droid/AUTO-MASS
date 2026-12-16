@@ -29,7 +29,7 @@ $user = $identity.User.Value
 $action = New-ScheduledTaskAction -Execute $exe -Argument '--no-browser' -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$settings = New-ScheduledTaskSettingsSet -Priority 4 -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Description 'AUTO-MAS 当前用户登录后启动托盘及后端，不自动弹出浏览器。' -Force | Out-Null
 Write-Host "已开启登录自启：$taskName"
 Write-Host '不会立即启动程序。原配置中的定时队列仍会按计划执行。'

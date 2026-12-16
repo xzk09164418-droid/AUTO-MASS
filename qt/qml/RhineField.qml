@@ -6,6 +6,24 @@ import "."
 C.TextField {
     id: fld
     property bool mono: false
+    property bool pathInput: false
+    // 热打开界面时，常驻托盘可能仍提供上一版的路径接口。
+    function pathText(value) {
+        if (typeof fileLocations.pathText === "function")
+            return fileLocations.pathText(value)
+        return value.trim().replace(/^"(.*)"$/, "$1")
+    }
+    Keys.onPressed: event => {
+        if (!pathInput || !event.matches(StandardKey.Paste)) return
+        if (typeof fileLocations.clipboardLocalPath !== "function") return
+        const path = fileLocations.clipboardLocalPath()
+        if (path) {
+            text = path
+            cursorPosition = length
+            textEdited()
+            event.accepted = true
+        }
+    }
     font.family: mono ? "Consolas" : Theme.font
     font.pixelSize: mono ? 14 : 15
     color: Theme.ink

@@ -2,21 +2,53 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QObject, QUrl, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDir, QObject, QRunnable, QThreadPool, QUrl, Slot
+from PySide6.QtGui import QDesktopServices, QGuiApplication
+
+
+def _path_rules():
+    # 导入路径规则会连带初始化配置和日志。保留同一套校验，在后台准备。
+    import app.models.general_paths as rules
+
+    return rules
 
 
 class FileLocations(QObject):
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        QThreadPool.globalInstance().start(QRunnable.create(_path_rules))
+
+    @Slot(str, result=str)
+    def pathText(self, value: str) -> str:
+        return _path_rules().pasted_path(value)
+
+    @Slot(result=str)
+    def clipboardLocalPath(self) -> str:
+        data = QGuiApplication.clipboard().mimeData()
+        urls = data.urls() if data is not None else []
+        if len(urls) == 1 and urls[0].isLocalFile():
+            return QDir.toNativeSeparators(urls[0].toLocalFile())
+        return ""
+
+    @Slot(str, str, str, bool, result=str)
+    def cleanupTargetError(self, name: str, path: str, mode: str, directory: bool) -> str:
+        try:
+            _path_rules().validate_cleanup_target(name, path, mode, directory)
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
     @Slot(result="QStringList")
     def drives(self) -> list[str]:
         return [drive.absoluteFilePath() for drive in QDir.drives()]
 
     @Slot(str, str, result="QVariantMap")
     def locate(self, value: str, base: str) -> dict:
+        pasted_path = _path_rules().pasted_path
         try:
-            path = Path(value or ".").expanduser()
+            path = Path(pasted_path(value) or ".").expanduser()
             if not path.is_absolute():
-                path = Path(base or Path.home()) / path
+                path = Path(pasted_path(base) or Path.home()) / path
             path = path.absolute()
             return {
                 "path": str(path),

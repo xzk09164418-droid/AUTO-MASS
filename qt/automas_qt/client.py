@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import mmap
 import subprocess
@@ -15,22 +14,19 @@ from PySide6.QtGui import QCursor, QIcon
 from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from .backend import ROOT_DIR, BackendSupervisor
+from app.services.instance_identity import (
+    instance_process_running,
+    local_port_listening,
+)
+
+from .backend import LINK_RETRY_MS, ROOT_DIR, BackendSupervisor
 
 
 def logoff_child_session() -> None:
-    """与 Web 托盘相同：清理完成后注销已启用的本地子会话。"""
-    if sys.platform != "win32":
-        return
-    api = ctypes.WinDLL("wtsapi32", use_last_error=True)
-    session = ctypes.c_uint32()
-    if not api.WTSGetChildSessionId(ctypes.byref(session)):
-        error = ctypes.get_last_error()
-        if error == 1168:
-            return
-        raise OSError(error, "无法取得远程桌面子会话，完全退出未完成")
-    if session.value != 0xFFFFFFFF and not api.WTSLogoffSession(None, session, True):
-        raise OSError(ctypes.get_last_error(), "无法注销远程桌面子会话，完全退出未完成")
+    """完整退出仅注销本目录创建的同一次登录。"""
+    from app.services.desktop_owner import logoff_after_shutdown
+
+    logoff_after_shutdown(ROOT_DIR)
 
 
 class ClientController(QObject):
@@ -45,19 +41,29 @@ class ClientController(QObject):
         super().__init__(parent)
         self.backend = backend
         self.window = None
+        self._release_token = 0
+        self._release_action = ""
         self._tray_theme = None
+        self.child_session_enabled = False
         try:
             settings = json.loads(
                 (ROOT_DIR / "config/Config.json").read_text(encoding="utf-8")
             )
-            self.start_hidden = (
-                settings.get("Start", {}).get("IfMinimizeDirectly") is True
+            child = settings.get("ChildSession") if isinstance(settings, dict) else None
+            self.child_session_enabled = (
+                isinstance(child, dict) and child.get("Enabled") is True
             )
-        except (OSError, ValueError):
+            start = settings.get("Start", {})
+            self.start_hidden = isinstance(start, dict) and start.get("IfMinimizeDirectly") is True
+        except (OSError, ValueError, AttributeError):
             self.start_hidden = False
         self.busy = False
+        self._control_request = None
         self._restart = False
         self._close_deadline = 0.0
+        self._logout_deadline = 0.0
+        self._close_sent = False
+        self._hidden_for_exit = False
         self._misses = 0
         self._display_prompt = None
         self._workers = ThreadPoolExecutor(max_workers=1)
@@ -118,9 +124,16 @@ class ClientController(QObject):
         self.tray.show()
         self.errorOccurred.connect(self._show_error)
         backend.eventReceived.connect(self._event)
+        backend.desktopPrompt.showRequested.connect(self.show_window)
 
     def set_window(self, window) -> None:
+        if self.window is not None:
+            self.window.frontendReleaseFinished.disconnect(self._edits_finished)
+            if self._tray_theme is not None:
+                self.window.trayDarkChanged.disconnect(self._sync_tray_theme)
         self.window = window
+        if window is not None:
+            window.frontendReleaseFinished.connect(self._edits_finished)
         self.tray.setToolTip(
             "AUTO-MAS（前端已打开）" if window is not None else "AUTO-MAS（前端已退出，后端仍在运行）"
         )
@@ -163,8 +176,21 @@ class ClientController(QObject):
         """)
 
     def _refresh_hotkeys(self) -> None:
+        if self.busy or self.backend.status != "ready":
+            return
+        port, process = self.backend.port, self.backend._process
+
+        def current() -> bool:
+            return (
+                not self.busy
+                and self.backend.status == "ready"
+                and port == self.backend.port
+                and process is self.backend._process
+                and (process is None or process.poll() is None)
+            )
+
         def loaded(result):
-            if not self._ok(result):
+            if not current() or not self._ok(result):
                 return
             keys = result.get("data", {}).get("Hotkey", {})
             for action, label, key in (
@@ -177,7 +203,16 @@ class ClientController(QObject):
                     label + (f" ({shortcut})" if shortcut else "")
                 )
 
-        self.backend.call("/api/setting/get", {}, loaded)
+        def verified(result):
+            if not current():
+                return
+            if result.get("instanceId") != self.backend._expected_id or not result.get("ready"):
+                self.backend.check_connection()
+                return
+            self.backend.call("/api/setting/get", {}, loaded)
+
+        # 菜单立即弹出。刷新热键前先确认端口未易主，忽略旧连接的迟到响应。
+        self.backend.call("/api/core/health", None, verified, timeout=1500)
 
     def _add(self, key, label, action) -> None:
         item = self.menu.addAction(label)
@@ -189,7 +224,7 @@ class ClientController(QObject):
             sys.platform == "win32"
             and reason == QSystemTrayIcon.ActivationReason.Context
         ):
-            if not self.busy:
+            if self.actions["exit"].isEnabled():
                 self.menu.popup(QCursor.pos())
             return
         if reason in (
@@ -200,8 +235,10 @@ class ClientController(QObject):
 
     @Slot()
     def show_window(self) -> None:
-        if self.busy:
+        if self.busy and not self._can_show_during_control():
             return
+        if self._release_action == "frontend":
+            self._release_action = ""
         if self.backend._replaced:
             self.backend.start()
         self.showRequested.emit()
@@ -210,36 +247,84 @@ class ClientController(QObject):
             self.window.raise_()
             self.window.requestActivate()
 
-    @Slot(result=bool)
-    def close_window(self) -> bool:
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            if (
-                QMessageBox.question(
-                    None,
-                    "退出 AUTO-MAS",
-                    "系统托盘不可用，是否等待后端清理后完整退出？",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                == QMessageBox.StandardButton.Yes
-            ):
-                self.shutdown_all()
-            return True
-        if self.window:
-            self.window.hide()
-        return True
-
+    @Slot()
     def release_frontend(self) -> None:
-        if self.busy:
+        if (
+            (self.busy and self._control_request is None)
+            or self._release_action
+            or self.window is None
+        ):
             return
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            self.errorOccurred.emit("系统托盘不可用，已保留界面。")
+        self.backend.desktopPrompt.answer(True)
+        # 无托盘时也能通过再次启动控制台，经本地单实例连接重建窗口。
+        self._prepare_release("frontend")
+
+    def _prepare_release(self, action: str) -> None:
+        self._release_token += 1
+        self._release_action = action
+        if self.window is None:
+            self._edits_finished(self._release_token, True)
             return
-        self.releaseRequested.emit()
+        # 先响应关闭。保存失败仍由 _edits_finished 恢复原窗口和未保存编辑。
+        if action == "frontend":
+            self.window.hide()
+        self.window.prepareFrontendRelease(self._release_token)
+
+    @Slot(int, bool)
+    def _edits_finished(self, token: int, ok: bool) -> None:
+        if token != self._release_token or not self._release_action:
+            return
+        action, self._release_action = self._release_action, ""
+        if not ok:
+            if action == "all":
+                self._hidden_for_exit = False
+                self._set_busy(False)
+            if self.window:
+                self.window.showNormal()
+                self.window.requestActivate()
+            box = QMessageBox(
+                QMessageBox.Icon.Warning,
+                "编辑尚未保存",
+                "保存未完成，可以返回修改或放弃未保存的编辑。",
+            )
+            keep = box.addButton("返回修改", QMessageBox.ButtonRole.RejectRole)
+            discard = box.addButton(
+                "放弃修改并退出", QMessageBox.ButtonRole.DestructiveRole
+            )
+            box.setDefaultButton(keep)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+            def answered() -> None:
+                if box.clickedButton() != discard or token != self._release_token:
+                    return
+                if action == "frontend":
+                    self.releaseRequested.emit()
+                else:
+                    self._set_busy(True)
+                    if self.window:
+                        self._hidden_for_exit = self.window.isVisible()
+                        self.window.hide()
+                    self._close_backend()
+
+            box.finished.connect(answered)
+            self._error_box = box
+            box.open()
+        elif action == "frontend":
+            self.releaseRequested.emit()
+        else:
+            self._close_backend()
+
+    def _can_show_during_control(self) -> bool:
+        return self._control_request is not None and self.backend.status == "ready"
 
     def _set_busy(self, value: bool) -> None:
         self.busy = value
-        self.menu.setEnabled(not value)
+        for key, action in self.actions.items():
+            action.setEnabled(
+                not value
+                or (key == "exit" and self._control_request is not None)
+                or (key == "show" and self._can_show_during_control())
+            )
 
     def _show_error(self, text: str) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "AUTO-MAS 操作未完成", text)
@@ -249,7 +334,16 @@ class ClientController(QObject):
 
     def _fail(self, text: str) -> None:
         self._close_timer.stop()
+        self._control_request = None
+        self.backend.cancel_close()
+        reopen = self._hidden_for_exit
+        self._hidden_for_exit = False
         self._set_busy(False)
+        if reopen:
+            if self.window:
+                self.window.showNormal()
+            else:
+                self.show_window()
         self.errorOccurred.emit(text)
 
     @staticmethod
@@ -263,37 +357,78 @@ class ClientController(QObject):
     def control(self, path: str, body: dict) -> None:
         if self.busy:
             return
+        request = self._control_request = object()
         self._set_busy(True)
+        process = self.backend._process
+        retries = iter(LINK_RETRY_MS)
+
+        def reconnect() -> None:
+            self._control_request = None
+            self._set_busy(False)
+            self.backend.check_connection()
+
+        def check() -> None:
+            if self._control_request is request:
+                self.backend.call("/api/core/health", None, health, timeout=1500)
 
         def health(result):
-            if result.get("instanceId") != self.backend._expected_id or not result.get(
-                "ready"
+            if self._control_request is not request:
+                return
+            # 只重试发送前的身份核对，不能把上一个进程的切换请求延后投给新队列。
+            if process is not self.backend._process or (
+                process is not None and process.poll() is not None
             ):
-                self._fail("后端尚未就绪或不属于本安装实例，已拒绝操作。")
+                reconnect()
+                return
+            if result.get("instanceId") != self.backend._expected_id or not result.get("ready"):
+                delay = next(retries, None)
+                if delay is None or result.get("instanceId") not in (None, self.backend._expected_id):
+                    reconnect()
+                else:
+                    self.backend.check_connection()
+                    QTimer.singleShot(delay, check)
                 return
             self.backend.call(path, body, done, timeout=120000)
 
         def done(result):
+            if self._control_request is not request:
+                return
+            if result.get("transportError") and not result.get("code"):
+                # 操作可能已经执行，连接恢复后只刷新状态，不重放命令。
+                reconnect()
+                return
+            self._control_request = None
             self._set_busy(False)
             if not self._ok(result):
                 self.errorOccurred.emit(str(result.get("message") or "后端操作失败"))
             elif path == "/api/dispatch/stop":
                 self.tray.setToolTip("AUTO-MAS（队列已停止，后端仍在运行）")
 
-        self.backend.call("/api/core/health", None, health)
+        check()
 
     def shutdown_all(self, *, restart: bool = False) -> None:
-        if self.busy:
+        if self.busy and self._control_request is None:
             return
+        # 完全退出本身会停止所有任务，在途控制的迟到回复不能再次启用托盘。
+        self._control_request = None
         self._set_busy(True)
         self._restart = restart
+        self._hidden_for_exit = bool(self.window and self.window.isVisible())
+        if self._hidden_for_exit:
+            self.window.hide()
+        self._prepare_release("all")
+
+    def _close_backend(self) -> None:
+        self._close_sent = False
+        self._close_timer.setInterval(500)
         self._misses = 0
         self._close_deadline = time.monotonic() + 120
         try:
             config = json.loads(
                 (ROOT_DIR / "config/Config.json").read_text(encoding="utf-8")
             )
-            self._close_child = config.get("ChildSession", {}).get("Enabled") is True
+            child = config.get("ChildSession") if isinstance(config, dict) else None
+            self._close_child = isinstance(child, dict) and child.get("Enabled") is True
         except FileNotFoundError:
             self._close_child = False
         except (OSError, ValueError) as error:
@@ -301,29 +436,35 @@ class ClientController(QObject):
             return
 
         def health(result):
-            if result.get("instanceId") not in (None, self.backend._expected_id):
-                self._fail("后端不属于本安装实例，已取消退出。")
+            if result.get("instanceId") != self.backend._expected_id:
+                # 短时断连或端口易主，继续核对退出状态，绝不向未知服务发送关闭请求。
+                self._close_timer.start()
                 return
-            if result.get("instanceId") is None:
-                if (
-                    result.get("transportError")
-                    == QNetworkReply.NetworkError.ConnectionRefusedError.value
-                ):
-                    self._close_timer.start()
-                else:
-                    self._fail(
-                        "无法确认后端状态，请恢复连接后重试；仅退出前端仍可使用。"
-                    )
-                return
-            self.backend.call("/api/core/close", {}, accepted, timeout=120000)
+            self._send_close()
 
+        self.backend.begin_close()
+        self.backend.call("/api/core/health", None, health)
+
+    def _send_close(self) -> None:
         def accepted(result):
+            # 服务可能在关闭响应送达前断开，仍须用独立健康检查确认退出。
+            if result.get("transportError") and not result.get("code"):
+                # 仅在重新核实仍是本安装的服务后，才可补发幂等的关闭请求。
+                self._close_sent = False
+                self._close_timer.start(500)
+                return
             if not self._ok(result):
                 self._fail(str(result.get("message") or "后端拒绝退出"))
                 return
+            # 表单已保存且后端已接受退出，此时可并行回收页面。若后续清理
+            # 失败，托盘按正常唤起路径重建窗口，不会丢失未提交的编辑。
+            if self.window:
+                self.releaseRequested.emit()
+            self._close_timer.setInterval(50)
             self._close_timer.start()
 
-        self.backend.call("/api/core/health", None, health)
+        self._close_sent = True
+        self.backend.call("/api/core/close", {}, accepted, timeout=120000)
 
     def _wait_for_close(self) -> None:
         self._close_timer.stop()
@@ -331,44 +472,87 @@ class ClientController(QObject):
             self._fail("后端尚未完成清理，已保留托盘，请查看日志后重试。")
             return
 
+        def finished():
+            self.backend.shutdown()
+            if self._close_child:
+                self._logout_deadline = time.monotonic() + 30.0
+                if self._logout is None or self._logout.done():
+                    self._logout = self._workers.submit(logoff_child_session)
+            else:
+                self._logout = None
+            self._finish_close()
+
+        # 已请求退出且监听已释放时，不必阻塞在下一次空端口连接上。
+        # 仍需同时确认自有进程和本目录的两个角色均已退出。
+        owned = self.backend._process
+        if self._close_sent and self.backend._stopping:
+            if owned is not None and owned.poll() is None:
+                self._close_timer.start()
+                return
+            # 托盘接管已有后端时没有 Popen，也可以先核对两个角色的互斥锁。
+            if instance_process_running(ROOT_DIR):
+                self._close_timer.start()
+                return
+            if local_port_listening(self.backend.port) is False:
+                finished()
+                return
+
         def checked(result):
+            process = self.backend._process
             if result.get("instanceId") == self.backend._expected_id:
                 self._misses = 0
-            elif result.get("instanceId") is not None:
-                self._fail("端口已被其他实例占用，已停止退出流程。")
+                if not self._close_sent:
+                    self._send_close()
+                else:
+                    self._close_timer.start()
                 return
+            if process is not None:
+                gone = process.poll() is not None
+            elif result.get("instanceId") is not None:
+                gone = True
             elif (
-                result.get("transportError")
+                sys.platform == "win32"
+                or result.get("transportError")
                 == QNetworkReply.NetworkError.ConnectionRefusedError.value
             ):
+                # 接管的后端退出后，端口可能立即被返回 404 的其他程序接走。
+                # Windows 连续两次未找到本实例时仍须核实桥接、后端的锁均已释放。
                 self._misses += 1
+                gone = self._misses >= 2
             else:
                 self._misses = 0
-            # 仅连续拒绝连接算退出；超时/坏响应不等于后端已完成清理。
-            if self._misses >= 2:
-                self.backend.shutdown()
-                self._logout = (
-                    self._workers.submit(logoff_child_session)
-                    if self._close_child
-                    else None
-                )
-                self._finish_close()
+                gone = False
+            if gone and not instance_process_running(ROOT_DIR):
+                finished()
             else:
                 self._close_timer.start()
 
-        self.backend.call("/api/core/health", None, checked, timeout=2000)
+        # Windows 回环连接也可能在两秒后才报告拒绝，过早取消会打断连续确认。
+        self.backend.call("/api/core/health", None, checked, timeout=6000)
 
     def _finish_close(self) -> None:
         if self._logout is not None:
             if not self._logout.done():
-                QTimer.singleShot(100, self._finish_close)
+                if time.monotonic() >= self._logout_deadline:
+                    if self.busy and self._close_child and self.backend._stopping:
+                        # Windows 可能仍在等待应用响应注销。不要在这时取消关闭、
+                        # 重新拉起后端或再次注销，沿用同一个 Future 等待系统完成。
+                        self.tray.setToolTip("AUTO-MAS（正在等待 Windows 注销桌面分身）")
+                        QTimer.singleShot(500, self._finish_close)
+                        return
+                    # 保留仍在执行的注销 Future，防止重试时向单线程执行器重复提交注销。
+                    self._fail("远程桌面子会话注销等待超时，请确认状态后重试。")
+                    return
+                QTimer.singleShot(50, self._finish_close)
                 return
+            logout, self._logout = self._logout, None
             try:
-                self._logout.result()
+                logout.result()
             except Exception as error:
                 self._fail(str(error))
                 return
         if self._restart:
+            self._hidden_for_exit = False
             self._set_busy(False)
             self.backend.start()
             self.show_window()

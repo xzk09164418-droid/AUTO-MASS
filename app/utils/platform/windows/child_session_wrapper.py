@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -18,6 +20,50 @@ from pathlib import Path
 from typing import Any
 
 FORCE_KILL_PASSES = 3
+
+
+class BackendStatus:
+    """同一次后台投递的跨会话状态副本。磁盘记录和停止文件仍按原协议维护。"""
+
+    def __init__(self, state_file: Path) -> None:
+        # 桥接在投递前创建，用每次随机生成的 job UUID 隔离不同安装和重试。
+        self.page = mmap.mmap(-1, 4096, tagname=f"Global\\AutoMAS-{state_file.stem}")
+
+    @classmethod
+    def open(cls, state_file: Path) -> BackendStatus | None:
+        if os.name == "nt":
+            try:
+                return cls(state_file)
+            except (OSError, ValueError):
+                pass  # 普通权限不一定能创建跨会话映射，回退到状态文件。
+        return None
+
+    def publish(self, state: dict[str, Any]) -> None:
+        # 仅首个成功独占状态文件的包装器能发布。运行与结束各写一次，先写内容
+        # 再切换标志，读端始终拿到完整记录；命令行、环境、错误详情不进共享区。
+        slot = 1 if state["status"] == "running" else 2
+        if self.page[0] >= slot:
+            return
+        fields = ("status", "session_id", "wrapper_pid", "target_pid", "returncode")
+        data = json.dumps({key: state[key] for key in fields}).encode("ascii")
+        offset = 1 if slot == 1 else 2048
+        self.page[offset:offset + len(data)] = data
+        self.page[0] = slot
+
+    @property
+    def ready(self) -> bool:
+        return self.page[0] in (1, 2)
+
+    def read(self) -> dict[str, Any] | None:
+        slot = self.page[0]
+        if slot not in (1, 2):
+            return None
+        raw = self.page[1:2048] if slot == 1 else self.page[2048:]
+        try:
+            state = json.loads(raw.rstrip(b"\0"))
+        except ValueError:
+            return None
+        return state if isinstance(state, dict) else None
 
 
 def _current_session_id() -> int | None:
@@ -33,18 +79,46 @@ def _current_session_id() -> int | None:
     return None
 
 
-def _write_state_atomic(state_file: Path, payload: dict[str, Any]) -> None:
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = state_file.with_suffix(state_file.suffix + ".tmp")
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
+def _write_state_atomic(
+    state_file: Path, payload: dict[str, Any], *, exclusive: bool = False
+) -> bool:
+    # 包装器以 -S 独立启动，不能依赖后端模块。共享冲突时保留上一份完整状态。
+    tmp_file = state_file.with_name(f".job-{os.urandom(12).hex()}.tmp")
     try:
-        tmp_file.write_text(data, encoding="utf-8")
-        os.replace(tmp_file, state_file)
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        stream = tmp_file.open("x", encoding="utf-8")
     except OSError:
-        try:
-            state_file.write_text(data, encoding="utf-8")
-        except OSError:
-            pass
+        return False
+    moved = False
+    try:
+        with stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        for delay in (0, 0.01, 0.03, 0.08):
+            if delay:
+                time.sleep(delay)
+            try:
+                if exclusive:
+                    # Windows rename 遇到已有文件会失败，不能用 replace 抢走投递。
+                    if os.name != "nt":
+                        os.link(tmp_file, state_file)
+                        return True
+                    os.rename(tmp_file, state_file)
+                else:
+                    os.replace(tmp_file, state_file)
+                moved = True
+                return True
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33):
+                    break
+    except OSError:
+        pass
+    finally:
+        if not moved:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return False
 
 
 def force_kill_tree_three_times(pid: int | None, exe_name: str | None = None) -> None:
@@ -84,6 +158,9 @@ def run_wrapper(
     cwd: Path | None = None,
     env_file: Path | None = None,
     raw_arguments: str | None = None,
+    *,
+    task_backend: bool = False,
+    backend_env: str | None = None,
 ) -> int:
     stop_file = state_file.with_suffix(state_file.suffix + ".stop")
     started_at = time.time()
@@ -102,19 +179,61 @@ def run_wrapper(
         "ended_at": None,
         "error": None,
     }
-    _write_state_atomic(state_file, state)
+    if task_backend:
+        # RunEx 的结果可能迟到。同一投递的多个包装器只允许一个创建目标，
+        # 其余实例不得覆盖先到者的 PID、心跳或退出码。
+        if not _write_state_atomic(state_file, state, exclusive=True):
+            return 1
+    else:
+        _write_state_atomic(state_file, state)
 
-    env = os.environ.copy()
-    if env_file and env_file.is_file():
-        try:
-            extra_env = json.loads(env_file.read_text(encoding="utf-8"))
-            if isinstance(extra_env, dict):
-                for k, v in extra_env.items():
-                    env[str(k)] = str(v)
-        except Exception:
-            pass
+    channel = BackendStatus.open(state_file) if task_backend else None
+
+    def update() -> bool:
+        saved = _write_state_atomic(state_file, state)
+        if channel is not None and state["status"] != "error":
+            channel.publish(state)
+        return saved
+
+    # 计划任务可能在监督器已经超时取消后才获调度。此时不要先启动
+    # 目标再强杀，尤其不能让过期后端参与本轮桌面恢复。
+    if stop_file.exists():
+        now = time.time()
+        state.update(status="killed", returncode=-9, updated_at=now, ended_at=now)
+        update()
+        stop_file.unlink(missing_ok=True)
+        return -9
 
     try:
+        env = os.environ.copy()
+        extra_env = {}
+        if backend_env is not None:
+            if not task_backend or env_file is not None:
+                raise ValueError("任务后端启动参数与环境文件冲突")
+            extra_env = json.loads(backend_env)
+            if not isinstance(extra_env, dict):
+                raise ValueError("任务后端启动参数格式错误")
+            env.update(extra_env)
+        elif env_file:
+            try:
+                extra_env = json.loads(env_file.read_text(encoding="utf-8"))
+                if isinstance(extra_env, dict):
+                    env.update({str(k): str(v) for k, v in extra_env.items()})
+            except (OSError, ValueError):
+                if task_backend:
+                    raise
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if task_backend and os.name == "nt":
+            if (
+                session_id is None
+                or not isinstance(extra_env, dict)
+                or extra_env.get("AUTO_MAS_EXECUTION_SESSION_ID") != str(session_id)
+            ):
+                raise RuntimeError("无法确认任务后端的目标桌面，已取消启动")
+            flags |= subprocess.ABOVE_NORMAL_PRIORITY_CLASS
+            env["AUTO_MAS_STARTUP_BOOST"] = "1"
+        if stop_file.exists():
+            raise RuntimeError("监督器已取消本次启动")
         proc = subprocess.Popen(
             command
             if raw_arguments is None
@@ -126,7 +245,7 @@ def run_wrapper(
             # pythonw 没有标准流，不能让子进程继承无效句柄并在退出刷新时失败。
             stdout=None if sys.stdout is not None else subprocess.DEVNULL,
             stderr=None if sys.stderr is not None else subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=flags,
         )
     except Exception as exc:
         now = time.time()
@@ -142,10 +261,16 @@ def run_wrapper(
         _write_state_atomic(state_file, state)
         return 1
 
+    if task_backend and os.name == "nt":
+        # 计划任务的启动优先级只覆盖包装器导入和创建后端，不留给心跳循环。
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        kernel.SetPriorityClass.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+        kernel.SetPriorityClass(kernel.GetCurrentProcess(), subprocess.NORMAL_PRIORITY_CLASS)
     state["target_pid"] = proc.pid
     state["status"] = "running"
     state["updated_at"] = time.time()
-    _write_state_atomic(state_file, state)
+    saved = update()
 
     try:
         while True:
@@ -160,7 +285,7 @@ def run_wrapper(
                         "ended_at": now,
                     }
                 )
-                _write_state_atomic(state_file, state)
+                update()
                 return int(ret)
 
             if stop_file.exists():
@@ -178,7 +303,7 @@ def run_wrapper(
                         "ended_at": now,
                     }
                 )
-                _write_state_atomic(state_file, state)
+                update()
                 try:
                     stop_file.unlink(missing_ok=True)
                 except OSError:
@@ -186,11 +311,16 @@ def run_wrapper(
                 return state["returncode"]
 
             now = time.time()
-            if now - float(state["updated_at"]) >= 1.0:
+            # 使用共享内存的任务后端只在状态迁移时落盘。无映射或上次写入
+            # 失败时沿用文件心跳，普通脚本仍使用原有的文件协议。
+            if (channel is None or not saved) and now - state["updated_at"] >= 1.0:
                 state["updated_at"] = now
-                _write_state_atomic(state_file, state)
+                saved = _write_state_atomic(state_file, state)
 
-            time.sleep(0.2)
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
     except KeyboardInterrupt:
         force_kill_tree_three_times(proc.pid)
         now = time.time()
@@ -202,7 +332,7 @@ def run_wrapper(
                 "ended_at": now,
             }
         )
-        _write_state_atomic(state_file, state)
+        update()
         return -9
 
 
@@ -211,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
         description="AUTO-MAS Child Session Process Wrapper"
     )
     parser.add_argument("--state-file", required=True, help="JSON 状态输出文件路径")
+    parser.add_argument("--task-backend", action="store_true")
+    parser.add_argument("--backend-env", help=argparse.SUPPRESS)
     parser.add_argument("--raw-arguments", default=None)
     parser.add_argument("--cwd", default=None, help="工作目录")
     parser.add_argument("--env-file", default=None, help="附加环境变量 JSON 文件")
@@ -232,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
         cwd=cwd_path,
         env_file=env_path,
         raw_arguments=args.raw_arguments,
+        task_backend=args.task_backend,
+        backend_env=args.backend_env,
     )
 
 

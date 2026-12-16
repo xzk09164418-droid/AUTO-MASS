@@ -24,10 +24,11 @@
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Depends
 from pydantic import Field
 
 from app.api.external_holds import router as external_holds_router
+from app.api.local_guard import require_local
 from app.core import Config, TaskManager
 from app.core.hotkey_manager import HotkeyManager
 from app.core.queue_result_store import read_queue_result
@@ -35,7 +36,9 @@ from app.models.schema import *
 from app.services import System
 from app.utils import get_logger
 
-router = APIRouter(prefix="/api/dispatch", tags=["任务调度"])
+router = APIRouter(
+    prefix="/api/dispatch", tags=["任务调度"], dependencies=[Depends(require_local)]
+)
 logger = get_logger("任务调度 API")
 
 

@@ -5,6 +5,7 @@ import copy
 import json
 import math
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -108,12 +109,20 @@ def reset(root: Path, backup: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["plan", "reset"])
+    parser.add_argument("action", choices=["plan", "reset", "logoff-owned"])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--backup", type=Path)
     args = parser.parse_args()
     if args.action == "plan":
         print(json.dumps(plan(args.root), ensure_ascii=True))
+    elif args.action == "logoff-owned":
+        root = Path(__file__).resolve().parents[1]
+        if args.root.resolve() != root:
+            parser.error("Only the current installation can release its desktop")
+        sys.path.insert(0, str(root))
+        from app.services.desktop_owner import logoff_owned_child
+
+        logoff_owned_child(root)
     else:
         if args.backup is None:
             parser.error("reset requires --backup")

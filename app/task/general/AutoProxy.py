@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Optional
 
 from app.core import Config
+from app.core.general_daily_limit import reserve_daily_start
+from app.core.general_history import GeneralLogBody
 from app.core.general_ownership import general_ownership
 from app.core.notify import should_send_result
 from app.core.ws import Publisher, protocol
@@ -141,6 +143,7 @@ class AutoProxyTask(ScriptAutoProxyBase):
         self.has_log_path = False
         self.general_log_monitor: LogMonitor | None = None
         self._cleanup_task: asyncio.Task | None = None
+        self._log_bodies: dict[datetime, GeneralLogBody] = {}
         self._cleanup_error = ""
         self._prepared = False
         self._recovery_used = False
@@ -315,25 +318,36 @@ class AutoProxyTask(ScriptAutoProxyBase):
         self.check_result = await self.check()
         if self.check_result != "Pass":
             return
+        daily_limit = self.script_config.get("Run", "DailyStartLimit")
+        if daily_limit and not await asyncio.to_thread(
+            reserve_daily_start, Config.database_path, self.script_info.script_id,
+            self.cur_user_item.user_id, self.curdate, daily_limit
+        ):
+            self.check_result = "已达每日启动上限，跳过本次运行"
+            self.cur_user_item.status = "跳过"
+            self.script_info.log = self.check_result
+            return
         await self.prepare()
         self.cur_user_item.status = "运行"
-        self._phase_deadline = time.monotonic() + self.run_timeout_seconds
+        attempt_limit = self.script_config.get("Run", "AttemptTimeLimit") * 60
+        remaining = (
+            self.remaining_hard_timeout_seconds() if attempt_limit else self.run_timeout_seconds
+        )
+        deadline = time.monotonic() + remaining
         try:
-            async with asyncio.timeout_at(self._phase_deadline):
+            async with asyncio.timeout_at(deadline):
                 await self.run_user_scripts_before()
             for attempt in range(self.script_config.get("Run", "RunTimesLimit")):
-                if time.monotonic() >= self._phase_deadline:
+                if time.monotonic() >= deadline:
                     self._set_result("任务总时限已耗尽", kind="timeout")
                     break
                 try:
-                    async with asyncio.timeout_at(self._phase_deadline):
-                        await self._run_attempt(
-                            use_restart=attempt > 0
-                            or self.script_info.script_id
-                            in self.task_info.desktop_restart_script_ids
-                        )
-                except TimeoutError:
-                    self._set_result("任务总时限已耗尽", kind="timeout")
+                    await self._run_timed_attempt(
+                        deadline,
+                        attempt_limit=attempt_limit,
+                        use_restart=attempt > 0
+                        or self.script_info.script_id in self.task_info.desktop_restart_script_ids,
+                    )
                 finally:
                     await self._cleanup_before_recovery()
                 if (
@@ -350,24 +364,52 @@ class AutoProxyTask(ScriptAutoProxyBase):
         if (
             not self.run_book
             and not self._cleanup_error
-            and self._failure_kind in {"stalled", "timeout"}
+            and self._failure_kind in {"stalled", "timeout", "attempt_timeout"}
             and self.script_config.get("Run", "TimeoutRecoveryEnabled")
+            and (not attempt_limit or time.monotonic() < deadline)
         ):
             self._recovery_used = True
             self._first_failure = self.cur_user_log.status
-            logger.warning(
-                f"首轮失败（{self._first_failure}），清理完成，开始唯一一次 30 分钟补跑"
-            )
-            self._phase_deadline = time.monotonic() + RECOVERY_SECONDS
+            logger.warning(f"常规尝试失败（{self._first_failure}），清理完成，开始唯一一次补跑")
+            recovery_deadline = time.monotonic() + RECOVERY_SECONDS
+            hard_limit_first = attempt_limit and deadline <= recovery_deadline
             try:
-                async with asyncio.timeout_at(self._phase_deadline):
-                    await self._run_attempt(use_restart=True)
-            except TimeoutError:
-                self._set_result("补跑超过 30 分钟", kind="timeout")
+                await self._run_timed_attempt(
+                    deadline if hard_limit_first else recovery_deadline,
+                    attempt_limit=attempt_limit,
+                    use_restart=True,
+                    deadline_message="任务总时限已耗尽" if hard_limit_first else "补跑超过 30 分钟",
+                )
             finally:
                 await self._cleanup_before_recovery()
             self._recovery_result = "补跑成功" if self.run_book else "补跑失败"
         self._finished = True
+
+    async def _run_timed_attempt(
+        self,
+        deadline: float,
+        *,
+        attempt_limit: float,
+        use_restart: bool,
+        deadline_message: str = "任务总时限已耗尽",
+    ) -> None:
+        now = time.monotonic()
+        if now >= deadline:
+            self._set_result(deadline_message, kind="timeout")
+            return
+        attempt_deadline = now + attempt_limit
+        single_limit_first = attempt_limit > 0 and attempt_deadline < deadline
+        timer = asyncio.timeout_at(attempt_deadline if single_limit_first else deadline)
+        try:
+            async with timer:
+                await self._run_attempt(use_restart=use_restart)
+        except TimeoutError:
+            if not timer.expired():
+                raise
+            if single_limit_first:
+                self._set_result("单次运行时限已耗尽", kind="attempt_timeout")
+            else:
+                self._set_result(deadline_message, kind="timeout")
 
     async def _cleanup_before_recovery(self) -> None:
         try:
@@ -375,6 +417,13 @@ class AutoProxyTask(ScriptAutoProxyBase):
         except CleanupFailed as e:
             self._cleanup_error = str(e)
             logger.error(self._cleanup_error)
+
+    def _history_path(self, start: datetime) -> Path:
+        return Config.build_history_log_path(
+            script_name=self.script_info.name,
+            user_name=self.cur_user_item.name,
+            log_time=start.astimezone(UTC4),
+        )
 
     def _set_result(self, message: str, *, kind: str = "error") -> None:
         self._failure_kind = kind
@@ -461,6 +510,17 @@ class AutoProxyTask(ScriptAutoProxyBase):
                         logger.warning(self._ownership_warning)
                 except Exception as e:
                     logger.warning(f"保存主体归属提示失败: {e}")
+
+            # 监看结束，正文可以暂存。只在最终统计时等待，慢盘不会占用
+            # 清理、下一轮尝试或补跑的时间预算。
+            if (
+                self.cur_user_log.content
+                and self.log_start_time not in self._log_bodies
+                and not getattr(self.task_info, "manual_pause_requested", False)
+            ):
+                self._log_bodies[self.log_start_time] = GeneralLogBody(
+                    self._history_path(self.log_start_time), self.cur_user_log.content
+                )
 
     async def _launch_original(self) -> None:
         await self._launch_game()
@@ -755,13 +815,11 @@ class AutoProxyTask(ScriptAutoProxyBase):
             raise CleanupFailed(f"进程清理失败: {e}") from e
 
     async def _legacy_cleanup(self):
-        """中止关联进程（底层通过 taskkill /F /T 连续强杀 3 遍）"""
+        """中止关联进程，保留进程树清理和按路径复查。"""
 
         errors = []
         try:
-            logger.info(
-                f"强制清理通用脚本进程 (taskkill /F /T x3): {self.script_exe_path}"
-            )
+            logger.info(f"强制清理通用脚本进程: {self.script_exe_path}")
             if (
                 hasattr(self, "general_process_manager")
                 and self.general_process_manager is not None
@@ -884,6 +942,19 @@ class AutoProxyTask(ScriptAutoProxyBase):
                 self._set_result(f"异常日志: {error_sign}")
 
     async def final_task(self):
+        try:
+            if self._log_bodies:
+                await asyncio.gather(
+                    *(body.writing for body in self._log_bodies.values()),
+                    return_exceptions=True,
+                )
+            await self._finish_user()
+        finally:
+            for body in self._log_bodies.values():
+                body.discard()
+            self._log_bodies.clear()
+
+    async def _finish_user(self):
         if self.check_result != "Pass" or not self._prepared:
             return
 
@@ -908,14 +979,12 @@ class AutoProxyTask(ScriptAutoProxyBase):
             self.general_log_monitor = None
 
         user_logs_list = []
+        written = {}
+        latest = {}
         for t, log_item in self.cur_user_item.log_record.items():
-            dt = t.astimezone(UTC4)
-            log_path = Config.build_history_log_path(
-                script_name=self.script_info.name,
-                user_name=self.cur_user_item.name,
-                log_time=dt,
-            )
-            user_logs_list.append(log_path.with_suffix(".json"))
+            log_path = self._history_path(t)
+            statistic_path = log_path.with_suffix(".json")
+            user_logs_list.append(statistic_path)
 
             if log_item.status == "通用脚本正常运行中":
                 log_item.status = "任务被用户手动中止"
@@ -928,7 +997,13 @@ class AutoProxyTask(ScriptAutoProxyBase):
                 else:
                     log_item.content = [f"无日志模式执行结束，状态: {log_item.status}"]
 
-            await Config.save_general_log(log_path, log_item.content, log_item.status)
+            latest[statistic_path] = (t, log_path, log_item)
+
+        # 同秒同路径只提交最后一份，统计仍按原始列表的顺序和次数读取。
+        for statistic_path, (t, log_path, log_item) in latest.items():
+            written[statistic_path] = await Config.save_general_log(
+                log_path, log_item.content, log_item.status, prepared=self._log_bodies.get(t)
+            )
 
         if self.push_log_enabled and self.push_log_patterns_compiled:
             for log_type, text in flush_patterns(
@@ -945,7 +1020,7 @@ class AutoProxyTask(ScriptAutoProxyBase):
 
         self.cur_user_item.push_log = self.push_log_buffer
 
-        statistics = await Config.merge_statistic_info(user_logs_list)
+        statistics = await Config.merge_statistic_info(user_logs_list, written=written)
         statistics["user_info"] = self.cur_user_item.name
         statistics["start_time"] = self.user_start_time.strftime("%Y-%m-%d %H:%M:%S")
         statistics["end_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

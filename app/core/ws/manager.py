@@ -130,7 +130,10 @@ class _MainConnectionManager:
             async with self._connection_lock:
                 if self._websocket is websocket:
                     self._websocket = None
-                    logger.warning("主 WebSocket 已断开，等待前端重新连接")
+                    if self._closing:
+                        logger.info("主 WebSocket 已随服务关闭")
+                    else:
+                        logger.warning("主 WebSocket 已断开，等待前端重新连接")
             await self._cancel_hook_tasks_for(generation)
             await Dispatcher.cancel_owner(generation)
 

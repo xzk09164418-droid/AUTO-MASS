@@ -1,15 +1,20 @@
 """Qt 游戏活动适配，沿用 Web 主页各来源的字段与时间语义。"""
 
+from __future__ import annotations
+
 import json
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
-import httpx
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
 from app.tools.reverse1999_calendar import activities_for_version
+
+if TYPE_CHECKING:
+    import httpx
 
 SRA = {
     "starrail": "sr",
@@ -226,6 +231,8 @@ def merge_endfield(
 
 
 def public_feed(game: str) -> dict:
+    import httpx
+
     with httpx.Client(timeout=15, follow_redirects=True) as client:
         if game != "reverse1999":
             return sra_feed(client, game)
@@ -280,6 +287,8 @@ class ActivityFeed(QObject):
             self.received.emit(game, version, json.dumps(result, ensure_ascii=False))
 
         def fetch():
+            import httpx
+
             if game != "endfield":
                 try:
                     emit(dict(code=200, data=public_feed(game)))

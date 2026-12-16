@@ -3,12 +3,12 @@
 import asyncio
 import hashlib
 import json
-import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.models.schema import GeneralOwnershipPromptData
+from app.utils.io import atomic_write, finish_write
 
 
 @dataclass
@@ -51,14 +51,13 @@ class GeneralOwnership:
         if confirmed:
             path.unlink(missing_ok=True)
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"fingerprint": fingerprint}), encoding="utf-8")
-        os.replace(temporary, path)
+        atomic_write(
+            path, json.dumps({"fingerprint": fingerprint}).encode(), skip_unchanged=True
+        )
 
     async def record(self, script_id: str, config, *, confirmed: bool) -> None:
         async with self._lock:
-            await asyncio.to_thread(
+            await finish_write(
                 self._save, script_id, self.fingerprint(config), confirmed
             )
 

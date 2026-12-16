@@ -23,10 +23,18 @@ def main() -> None:
     store = module.DesktopRecoveryStore(args.root)
     if args.action == "resume":
         if not args.acknowledge_fault_resolved:
-            parser.error("必须明确确认故障已处理；该动作会重置一次自动重启额度")
+            parser.error(
+                "必须明确确认故障已处理。该操作允许续跑队列并恢复一次保留配置重置的机会"
+            )
+        if (store.root / "clean-restart.json").is_file():
+            print("已有保留配置重置请求。启动 MASS 后会继续该请求。")
+            return
         store.tasks()  # 身份清单不可读时不能猜测要启动哪个队列。
-        store.write("control.json", {"phase": "recovering", "reboot_used": False})
-        print("已请求人工恢复；主桌面仍会检查 UU；实机测试模式还会检查回退保护。")
+        store.write(
+            "control.json",
+            {"phase": "recovering", "reboot_used": False, "manual_resume": True},
+        )
+        print("已请求人工恢复；实机测试模式还会检查回退保护。")
     else:
         print(json.dumps(store.control(), ensure_ascii=False, indent=2))
 

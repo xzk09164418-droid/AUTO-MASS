@@ -65,7 +65,6 @@ from app.utils.network_policy import require_network_feature
 
 from .config import Config, GeneralConfig
 from .queue_control import QueueControl, QueueControlChanged
-from .queue_result_store import save_queue_result
 from .queue_cycle import (
     CycleEntry,
     collect_cycle_entries,
@@ -79,10 +78,10 @@ from .queue_cycle import (
     parse_cycle_time,
     sort_for_preview,
 )
+from .queue_result_store import prepare_queue_result, save_queue_result
 from .queue_summary import (
     QueueSummaryLedger,
     SummaryWindow,
-    script_outcome,
     send_queue_summary,
 )
 from .ws import MainConnection, Publisher, protocol
@@ -249,6 +248,13 @@ class TaskInfo(TaskItem):
     control: QueueControl = field(default_factory=QueueControl, init=False, repr=False)
     manual_pause_requested: bool = field(default=False, init=False)
     pause_cleanup_error: str = field(default="", init=False)
+    cleanup_failure_script_id: str | None = field(default=None, init=False)
+    cleanup_failure_reason: str = field(default="", init=False)
+    cleanup_failure_script_completed: bool = field(default=False, init=False)
+    cleanup_restarted_script_ids: set[str] = field(
+        default_factory=set, init=False, repr=False
+    )
+    post_recovery_idle_seconds: float = field(default=0.0, init=False, repr=False)
     community_sign_notification: "TaskCommunitySignNotification | None" = field(
         default=None, init=False, repr=False
     )
@@ -516,6 +522,7 @@ class Task(TaskExecuteBase):
         self.task_info = task_info
         self.script_identities = script_identities
         self._on_finished = on_finished
+        self._result_connection: asyncio.Task[sqlite3.Connection | None] | None = None
         self.script_run_days = script_run_days
         self.run_weekday = datetime.now().strftime("%A")
         self.script_reservations = script_reservations or _ScriptTaskReservations()
@@ -616,6 +623,15 @@ class Task(TaskExecuteBase):
             for script_id in script_ids
         ]
         self.task_info.schedule_on_change()
+
+        if (
+            self.task_info.queue_id is not None
+            and self._on_finished is not None
+            and self._result_connection is None
+        ):
+            self._result_connection = asyncio.create_task(
+                asyncio.to_thread(prepare_queue_result)
+            )
 
         logger.success(
             f"任务 {self.task_info.task_id} 检索完成，包含 {len(self.task_info.script_list)} 个脚本项"
@@ -796,14 +812,7 @@ class Task(TaskExecuteBase):
             if result != "blocked":
                 self._summary_ledger.complete(
                     entry.queue_item_id,
-                    entry.script_name,
-                    (
-                        script_outcome(self.task_info.script_list[entry.index])
-                        if result == "success"
-                        else "unfinished"
-                        if result == "skipped"
-                        else result
-                    ),
+                    self.task_info.script_list[entry.index],
                     datetime.now(),
                 )
                 self._observe_cycle_summary(
@@ -833,7 +842,7 @@ class Task(TaskExecuteBase):
         self._summary_ledger.observe(
             specs,
             [
-                (entry.queue_item_id, entry.script_name, min(entry.next_run_at, now))
+                (entry.queue_item_id, min(entry.next_run_at, now))
                 for entry in entries
                 if entry.is_due
                 or entry.script_id in self.task_info.desktop_restart_script_ids
@@ -1096,8 +1105,55 @@ class Task(TaskExecuteBase):
         self.task_info.cycle_next_list = preview[:CYCLE_PREVIEW_SIZE]
         self.task_info.schedule_on_change()
 
+    async def _wait_post_recovery_idle(self) -> None:
+        if self.task_info.post_recovery_idle_seconds <= 0:
+            return
+        control = self.task_info.control
+
+        async def yield_desktop(label: str) -> None:
+            while True:
+                if self.is_closing:
+                    raise asyncio.CancelledError
+                await control.wait_resource(
+                    ChildSessionManager.wait_if_external_requested(boundary_label=label)
+                )
+                if not ChildSessionManager.has_external_lease_requests():
+                    return
+                # 控制状态变化可能打断资源等待，不能把中断视为桌面已归还。
+                await control.wait_paused()
+
+        await yield_desktop("桌面恢复后外部申请让渡")
+        idle_seconds = self.task_info.post_recovery_idle_seconds
+        seq = ChildSessionManager.lease_activity_seq()
+        deadline = time.monotonic() + idle_seconds
+        while True:
+            if control.paused:
+                await control.wait_paused()
+                seq = ChildSessionManager.lease_activity_seq()
+                deadline = time.monotonic() + idle_seconds
+                continue
+            if self.is_closing:
+                raise asyncio.CancelledError
+            if ChildSessionManager.has_external_lease_requests():
+                await yield_desktop("桌面恢复空闲期外部申请让渡")
+                # 外部程序借用并归还后重新计满连续空闲缓冲，避免归还瞬间立刻抢跑。
+                seq = ChildSessionManager.lease_activity_seq()
+                deadline = time.monotonic() + idle_seconds
+                continue
+            current_seq = ChildSessionManager.lease_activity_seq()
+            if current_seq != seq:
+                seq = current_seq
+                deadline = time.monotonic() + idle_seconds
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.5, remaining))
+        self.task_info.post_recovery_idle_seconds = 0.0
+
     async def main_task(self):
         if self.task_info.is_cycle:
+            await self._wait_post_recovery_idle()
             await self._run_cycle_task()
             return
 
@@ -1149,6 +1205,7 @@ class Task(TaskExecuteBase):
         for i in range(start_index):
             self.task_info.script_list[i].status = "跳过"
 
+        await self._wait_post_recovery_idle()
         await ensure_desktop_available()
         await self._run_script_list(start_index)
         self._summary_run_finished = True
@@ -1156,14 +1213,16 @@ class Task(TaskExecuteBase):
     async def _run_queue_extra_script(
         self, queue_id: str | uuid.UUID, if_key: str, path_key: str, label: str
     ) -> bool:
-        if self.stopped_manually or self.is_closing:
-            return False
-
         queue_uid = uuid.UUID(str(queue_id))
         if queue_uid not in Config.QueueConfig:
             return False
         queue_config = Config.QueueConfig[queue_uid]
         if not queue_config.get("Info", if_key):
+            return False
+        run_to_completion = if_key == "IfScriptAfterTask" and queue_config.get(
+            "Info", "RunAfterScriptOnStop"
+        )
+        if (self.stopped_manually or self.is_closing) and not run_to_completion:
             return False
 
         script_path = str(queue_config.get("Info", path_key) or "").strip()
@@ -1184,11 +1243,15 @@ class Task(TaskExecuteBase):
             type=protocol.TASK_NOTICE,
             data=WSTaskNoticeData(level="info", message=f"开始执行{label}"),
         )
-        if self.stopped_manually or self.is_closing:
-            return False
         # 只有配置了前后置脚本才加载执行工具，避免启动时连带加载通用专项。
         from app.task.general.tools import execute_script_task
-
+        if run_to_completion:
+            # 已退出游戏任务的收尾阶段无需等暂停或桌面借用。根任务的 finalizer 会等待此调用。
+            succeeded = await execute_script_task(Path(script_path), label)
+            if not succeeded:
+                logger.warning(f"{label}执行失败: {script_path}")
+                self._record_error(f"{label}执行失败")
+            return succeeded
         control = self.task_info.control
         while not self.stopped_manually and not self.is_closing:
             await control.wait_paused()
@@ -1526,6 +1589,52 @@ class Task(TaskExecuteBase):
                 self.script_reservations.release(current_script_uid, reservation_owner)
                 self.task_info.flush_replays(script_item)
 
+            info = self.task_info
+            if info.cleanup_failure_script_id == script_item.script_id:
+                from app.core.desktop_recovery import DesktopRecovery
+
+                cleanup_reason = info.cleanup_failure_reason
+                script_completed = info.cleanup_failure_script_completed
+                info.cleanup_failure_script_id = None
+                info.cleanup_failure_reason = ""
+                info.cleanup_failure_script_completed = False
+
+                if script_completed and idx + 1 == len(info.script_list):
+                    skip_reason = "队列末项已完成，正常结束队列"
+                elif not DesktopRecovery.enabled:
+                    skip_reason = "桌面恢复未启用"
+                elif script_item.script_id in info.cleanup_restarted_script_ids:
+                    skip_reason = "该脚本已达到一次清理重启上限"
+                elif ChildSessionManager.has_granted_external_lease():
+                    skip_reason = "外部程序正在使用桌面"
+                else:
+                    if script_completed:
+                        target_script_id = info.script_list[idx + 1].script_id
+                    else:
+                        target_script_id = script_item.script_id
+                        info.cleanup_restarted_script_ids.add(target_script_id)
+                    committed = await DesktopRecovery.request(
+                        f"残留进程清理失败（{cleanup_reason}），重启远程桌面后继续",
+                        allow_reboot=False,
+                        checkpoint_overrides={info.task_id: target_script_id},
+                        cleanup_restarted_overrides={
+                            info.task_id: sorted(info.cleanup_restarted_script_ids)
+                        },
+                    )
+                    if committed:
+                        self.is_closing = True
+                        return
+                    if not script_completed:
+                        info.cleanup_restarted_script_ids.discard(target_script_id)
+                    skip_reason = "桌面恢复请求未能提交，已撤销本次重启配额"
+
+                logger.warning(
+                    f"脚本 {script_item.name} 残留进程清理失败（{cleanup_reason}），"
+                    f"跳过桌面重启：{skip_reason}"
+                )
+                if not script_completed:
+                    script_item.status = "异常"
+
             self.task_info.external_restart_script_ids.discard(script_item.script_id)
             self.task_info.desktop_restart_script_ids.discard(script_item.script_id)
             if nav_offset is not None:
@@ -1535,6 +1644,17 @@ class Task(TaskExecuteBase):
                 control.index = idx
 
     async def final_task(self) -> None:
+        try:
+            await self._finish_task()
+        finally:
+            # 收尾脚本、通知或发布中断时也要释放尚未使用的连接。
+            if self._result_connection is not None:
+                db = await self._result_connection
+                self._result_connection = None
+                if db is not None:
+                    await asyncio.to_thread(db.close)
+
+    async def _finish_task(self) -> None:
         self.task_info.flush_replays()
 
         if self._queue_run_started and self.task_info.queue_id is not None:
@@ -1564,8 +1684,8 @@ class Task(TaskExecuteBase):
             window = SummaryWindow(
                 self._summary_started, None, frozenset(), ended=datetime.now()
             )
-            for index, script in enumerate(self.task_info.script_list):
-                window.record(str(index), script.name, script_outcome(script))
+            for script in self.task_info.script_list:
+                window.record(script)
             queue_uid = uuid.UUID(self.task_info.queue_id)
             queue = (
                 Config.QueueConfig[queue_uid]
@@ -1610,7 +1730,11 @@ class Task(TaskExecuteBase):
             self._on_finished(result)
             if result.queueId:
                 try:
-                    await asyncio.to_thread(save_queue_result, result)
+                    db = None
+                    if self._result_connection is not None:
+                        db = await self._result_connection
+                        self._result_connection = None
+                    await asyncio.to_thread(save_queue_result, result, db)
                 except (OSError, sqlite3.Error) as error:
                     logger.warning(f"保存队列结束快照失败: {error}")
 
@@ -1715,13 +1839,15 @@ class _TaskManager:
         )
 
     async def _run_deferred_timed_queue(self, queue_id: uuid.UUID) -> None:
+        consecutive_failures = 0
+        initial_finished_at = time.perf_counter()
         try:
-            while self._pending_timed_queue_runs.get(queue_id, 0):
+            while self._pending_timed_queue_runs.get(queue_id, 0) > 0:
                 while self.is_queue_running(queue_id):
                     await asyncio.sleep(0.2)
                 if queue_id not in Config.QueueConfig:
                     return
-                finished_at = self._queue_finished_at.get(queue_id, time.perf_counter())
+                finished_at = self._queue_finished_at.get(queue_id, initial_finished_at)
                 logger.info(f"队列 {queue_id} 将于收尾 10 秒后启动顺延定时")
                 remaining = finished_at + 10 - time.perf_counter()
                 while remaining > 0:
@@ -1751,11 +1877,22 @@ class _TaskManager:
                         },
                         trigger_source="scheduled_task",
                     )
-                except RuntimeError:
-                    if self.is_queue_running(queue_id):
+                except ValueError:
+                    logger.exception(f"队列 {queue_id} 顺延定时配置无效")
+                    self._pending_timed_queue_runs.pop(queue_id, None)
+                    return
+                except Exception as error:
+                    if isinstance(error, RuntimeError) and self.is_queue_running(queue_id):
                         continue
-                    raise
+                    consecutive_failures += 1
+                    delay = min(60, 5 * (2 ** (consecutive_failures - 1)))
+                    logger.exception(
+                        f"队列 {queue_id} 顺延定时启动失败（第 {consecutive_failures} 次），{delay} 秒后重试"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 self._pending_timed_queue_runs[queue_id] -= 1
+                consecutive_failures = 0
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1763,13 +1900,19 @@ class _TaskManager:
         finally:
             if self._timed_queue_workers.get(queue_id) is asyncio.current_task():
                 self._timed_queue_workers.pop(queue_id, None)
-                self._pending_timed_queue_runs.pop(queue_id, None)
+                if (
+                    self._pending_timed_queue_runs.get(queue_id, 0) <= 0
+                    or queue_id not in Config.QueueConfig
+                    or Config.QueueConfig[queue_id].get("Info", "CycleEnabled")
+                    or not Config.QueueConfig[queue_id].get("Info", "TimeEnabled")
+                ):
+                    self._pending_timed_queue_runs.pop(queue_id, None)
 
     async def cancel_pending_timed_queue_runs(
         self, queue_id: str | uuid.UUID | None = None
     ) -> None:
         queue_ids = (
-            list(self._timed_queue_workers)
+            self._timed_queue_workers.keys() | self._pending_timed_queue_runs.keys()
             if queue_id is None
             else [uuid.UUID(str(queue_id))]
         )
@@ -1993,6 +2136,8 @@ class _TaskManager:
         instance_idx: int | None = None,
         desktop_recovery_task_id: str | None = None,
         manual_paused: bool = False,
+        cleanup_restarted_script_ids: list[str] | None = None,
+        post_recovery_idle_seconds: float = 0.0,
     ) -> uuid.UUID:
         from app.core.desktop_recovery import DesktopRecovery
 
@@ -2041,7 +2186,6 @@ class _TaskManager:
                 raise RuntimeError(
                     f"循环队列 {Config.QueueConfig[uid].get('Info', 'Name')} 已在运行"
                 )
-            Config.running_cycle_queue_ids.add(uid)
 
         selected_user_ids: frozenset[str] | None = None
         selected_user_scope: dict[str, frozenset[str]] | None = None
@@ -2113,6 +2257,10 @@ class _TaskManager:
 
         self._creating_tasks += 1
         self._creating_tasks_idle.clear()
+        cycle_reserved = False
+        if is_cycle:
+            Config.running_cycle_queue_ids.add(uid)
+            cycle_reserved = True
         try:
             logger.info(
                 f"创建任务: {task_uid}, 模式: {mode}, 触发来源: {trigger_source}"
@@ -2130,6 +2278,12 @@ class _TaskManager:
                 is_cycle=is_cycle,
                 view_only=view_only and exec_mode == "ScriptConfig",
                 instance_idx=instance_idx if exec_mode == "ScriptConfig" else None,
+            )
+            self.task_info[task_uid].cleanup_restarted_script_ids = set(
+                cleanup_restarted_script_ids or ()
+            )
+            self.task_info[task_uid].post_recovery_idle_seconds = max(
+                0.0, float(post_recovery_idle_seconds)
             )
             self.task_handler[task_uid] = Task(
                 self.task_info[task_uid],
@@ -2168,7 +2322,7 @@ class _TaskManager:
         except BaseException:
             if reservation_acquired and script_uid is not None:
                 self._script_reservations.release(script_uid, reservation_owner)
-            if is_cycle:
+            if cycle_reserved:
                 Config.running_cycle_queue_ids.discard(uid)
             self.task_handler.pop(task_uid, None)
             self.task_info.pop(task_uid, None)

@@ -28,6 +28,7 @@ SRC / HSR / MaaEnd / OkNte / general / Okww / MAA / M9A / MaaFW / BetterGI 的
 ``screenshot_entries``）与通知截图上限也在这里，供各专项共用。
 """
 
+import asyncio
 import io
 from collections.abc import Sequence
 from html import escape
@@ -37,6 +38,7 @@ from typing import Any
 from app.core import Config
 from app.core.notify import (
     DispatchResult,
+    NotifyTarget,
     dispatch_task_report,
     global_target,
     should_send_result,
@@ -51,6 +53,19 @@ from app.tools.community_notify import get_task_community_summary
 from app.utils import get_logger
 
 logger = get_logger("任务通知核心")
+
+
+async def render_report_html(
+    template_name: str, message: dict, targets: Sequence[NotifyTarget]
+) -> str | None:
+    """没有投递渠道时跳过模板，仍按原流程汇总、分发和记录渠道状态。"""
+    if not any(target.channels for target in targets):
+        return None
+
+    def render() -> str:
+        return Config.notify_env.get_template(template_name).render(message)
+
+    return await asyncio.to_thread(render)
 
 
 async def push_proxy_result(
@@ -92,7 +107,7 @@ async def push_proxy_result(
         f"已完成数: {message['completed_count']}, 未完成数: {message['uncompleted_count']}\n\n"
         f"{message['result']}"
     )
-    template = Config.notify_env.get_template(result_template)
+    targets = [global_target(include_system=False)]
     counts = (
         f"已完成用户数: {message['completed_count']}, "
         f"未完成用户数: {message['uncompleted_count']}"
@@ -110,7 +125,7 @@ async def push_proxy_result(
         NotifyPayload(
             title=title,
             text=message_text,
-            html=template.render(message),
+            html=await render_report_html(result_template, message, targets),
             signature_sep=signature_sep,
             summary=NotificationSummary(
                 text=counts,
@@ -119,7 +134,7 @@ async def push_proxy_result(
             ),
             images=tuple(images),
         ),
-        [global_target(include_system=False)],
+        targets,
         task_info,
         summary_text=summary_text,
     )

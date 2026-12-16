@@ -39,6 +39,22 @@ namespace BetterGenshinImpact.Service.ChildSession
 
         [DllImport("wtsapi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WTSRegisterSessionNotification(IntPtr window, uint flags);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WTSUnRegisterSessionNotification(IntPtr window);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool WTSQuerySessionInformationW(
+            IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr buffer);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool WTSLogoffSession(
             IntPtr serverHandle,
             uint sessionId,
@@ -168,12 +184,24 @@ namespace BetterGenshinImpact.Service.ChildSession
                 : null;
         }
 
-        internal static uint? TerminateChildSession()
+        internal static bool IsSessionDisconnected(uint sessionId)
         {
-            return TerminateChildSession(true);
+            const int WtsConnectState = 8, WtsDisconnected = 4;
+            IntPtr buffer;
+            uint bytes;
+            if (!WTSQuerySessionInformationW(CurrentServerHandle, sessionId, WtsConnectState, out buffer, out bytes))
+                return false;
+            try
+            {
+                return buffer != IntPtr.Zero && bytes >= sizeof(int) && Marshal.ReadInt32(buffer) == WtsDisconnected;
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
+            }
         }
 
-        internal static uint? TerminateChildSession(bool wait)
+        internal static uint? TerminateChildSession(uint expectedSessionId, bool wait)
         {
             uint childSessionId;
             if (!WTSGetChildSessionId(out childSessionId))
@@ -189,7 +217,7 @@ namespace BetterGenshinImpact.Service.ChildSession
                     string.Format("无法取得 RDP Child Session ID（Win32 错误 {0}）", error));
             }
 
-            if (childSessionId == NoChildSessionId)
+            if (childSessionId == NoChildSessionId || childSessionId != expectedSessionId)
             {
                 return null;
             }

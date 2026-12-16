@@ -12,6 +12,7 @@ Item {
     property real intro: 0
     property bool current: false
     property bool dimmed: false
+    property bool inFlight: false
 
     signal activated()
     signal hovered()
@@ -26,12 +27,12 @@ Item {
     x: d.x - d.w / 2 + px
     y: d.y - d.h / 2 + py
     z: hot ? 5 : 0
-    opacity: intro * (dimmed && !hot ? 0.9 : 1) * (parent && parent.chrome !== undefined ? parent.chrome : 1)
+    opacity: inFlight ? 0 : intro * (dimmed && !hot ? 0.9 : 1) * (parent && parent.chrome !== undefined ? parent.chrome : 1)
     scale: (0.82 + 0.18 * intro) * (hot ? 1.05 : 1)
     activeFocusOnTab: true
 
     Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
-    Behavior on opacity { NumberAnimation { duration: 220 } }
+    Behavior on opacity { enabled: !tile.inFlight; NumberAnimation { duration: 220 } }
 
     Accessible.role: Accessible.Button
     Accessible.name: d.n + " " + d.zh

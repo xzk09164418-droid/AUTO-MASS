@@ -67,22 +67,6 @@ namespace BetterGenshinImpact.Service.ChildSession
             ApplyDisplayDpi(IsHandleCreated ? (int)GetDpiForWindow(Handle) : 96);
         }
 
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            if (_responsiveReady) ApplyDisplayDpi((int)GetDpiForWindow(Handle));
-        }
-
-        protected override void WndProc(ref Message message)
-        {
-            const int DpiChanged = 0x02E0;
-            base.WndProc(ref message);
-            if (message.Msg == DpiChanged && _responsiveReady)
-            {
-                ApplyDisplayDpi((int)(message.WParam.ToInt64() & 0xffff));
-            }
-        }
-
         private void ApplyDisplayDpi(int dpi)
         {
             // 使用明确的像素字体，只缩放一次；避免 WinForms 自动缩放与手动坐标叠加。

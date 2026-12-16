@@ -1,12 +1,11 @@
 ﻿# 独立于 MAS 与 Child Session 的测试回退保护。Arm 必须由管理员显式执行。
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'Arm', 'Cancel', 'Status', 'DailyStatus', 'Watch')]
+    [ValidateSet('Prepare', 'Arm', 'Cancel', 'Status', 'Watch')]
     [string]$Action = 'Status',
     [Parameter(Mandatory = $true)][string]$Root,
     [string]$Baseline,
     [string]$RunId,
-    [switch]$UUVerified,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -49,12 +48,6 @@ function Assert-Admin {
         throw '需要管理员权限安装跨注销、跨重启的看门狗'
     }
 }
-function Assert-UU {
-    $service = Get-Service -Name 'MuMuRemoteService'
-    if ($service.Status -ne 'Running' -or $service.StartType -ne 'Automatic') {
-        throw 'UU 远程服务必须处于运行及自动启动状态'
-    }
-}
 function Get-Run {
     $active = Read-Json $pointer
     if ($RunId -and $active.runId -ne $RunId) { throw '当前看门狗与指定轮次不一致' }
@@ -63,13 +56,6 @@ function Get-Run {
     $manifest = Read-Json (Join-Path $directory 'manifest.json')
     if ($manifest.root -ne $Root -or $manifest.runId -ne $active.runId) { throw '看门狗实例不匹配' }
     return @{ directory = $directory; manifest = $manifest; state = (Join-Path $directory 'state.json') }
-}
-
-# 日常恢复不依赖临时测试轮次；仍要求 UU 服务运行且自动启动。
-if ($Action -eq 'DailyStatus') {
-    Assert-UU
-    @{ ready=$true; mode='daily' } | ConvertTo-Json -Compress
-    exit
 }
 
 if ($Action -eq 'Prepare') {
@@ -105,7 +91,7 @@ if ($Action -eq 'Prepare') {
         if ($exists) { Copy-Item -LiteralPath $target -Destination $backup }
         $files += @{ relative = $relative; existed = $exists; hash = (Get-Hash $target); backup = [IO.Path]::GetFileName($backup) }
     }
-    # 登录与自启只备份白名单；不读取密码、LSA secret 或 UU 配置。
+    # 登录与自启只备份白名单；不读取密码或 LSA secret。
     $registry = @()
     $registrySpecs = @(
         @{ path='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'; names=@('AutoAdminLogon', 'ForceAutoLogon', 'DefaultUserName', 'DefaultDomainName') },
@@ -141,8 +127,6 @@ $cancelFile = Join-Path (Split-Path $pointer) ($manifest.runId + '.cancel')
 
 if ($Action -eq 'Arm') {
     Assert-Admin
-    Assert-UU
-    if (-not $UUVerified) { throw '必须先从另一设备确认 UU 能实际控制本机，再传入 UUVerified' }
     if ($state.status -ne 'prepared') { throw '每轮只能启用一次，必须重新 Prepare' }
     if ($Root.Contains('"')) { throw '目录包含不支持的引号' }
     $worker = Join-Path $run.directory 'guard.ps1'
@@ -152,7 +136,7 @@ if ($Action -eq 'Arm') {
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1)
     Register-ScheduledTask -TaskName $taskName -Action $actionSpec -Trigger $triggers -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    Write-JsonAtomic $run.state @{ status='armed'; runId=$manifest.runId; deadline=($now+1800); uuVerifiedAt=$now; heartbeat=0; taskName=$taskName }
+    Write-JsonAtomic $run.state @{ status='armed'; runId=$manifest.runId; deadline=($now+1800); heartbeat=0; taskName=$taskName }
     Start-ScheduledTask -TaskName $taskName
     @{ status='armed'; runId=$manifest.runId; deadline=($now+1800) } | ConvertTo-Json -Compress
     exit
@@ -170,11 +154,10 @@ if ($Action -eq 'Cancel') {
     throw '取消请求已写入，但看门狗尚未确认；保护仍可能有效'
 }
 if ($Action -eq 'Status') {
-    Assert-UU
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     $ready = $state.status -eq 'armed' -and $task.State -eq 'Running' -and ($now-$state.heartbeat) -lt 15 -and ($state.deadline-$now) -gt 90
-    @{ ready=[bool]$ready; status=$state.status; runId=$manifest.runId; deadline=$state.deadline; uuVerifiedAt=$state.uuVerifiedAt; heartbeat=$state.heartbeat } | ConvertTo-Json -Compress
+    @{ ready=[bool]$ready; status=$state.status; runId=$manifest.runId; deadline=$state.deadline; heartbeat=$state.heartbeat } | ConvertTo-Json -Compress
     exit
 }
 
@@ -196,12 +179,12 @@ if ($DryRun) { @{ status='dryRun'; files=$manifest.files.Count } | ConvertTo-Jso
 $state.status = 'reverting'
 Write-JsonAtomic $run.state $state
 try {
-    # 校验全部备份后才开始恢复，不启动或停止 UU 的任何组件。
+    # 校验全部备份后才开始恢复。
     foreach ($file in $manifest.files) {
         $null = Resolve-Target $file.relative
         if ($file.existed -and (Get-Hash (Join-Path $run.directory $file.backup)) -ne $file.hash) { throw '回退备份校验失败' }
     }
-    # 仅结束本工作目录的 MAS 进程，避免运行中的 EXE 锁住回退文件。UU 不在目标集合中。
+    # 仅结束本工作目录的 MAS 进程，避免运行中的 EXE 锁住回退文件。
     $ownedExecutables = @(
         (Join-Path $Root 'AUTO-MAS.exe'),
         (Join-Path $Root 'res/ChildSessionHost/AutoMas.ChildSessionHost.exe'),

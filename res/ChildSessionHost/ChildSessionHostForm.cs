@@ -104,6 +104,12 @@ namespace BetterGenshinImpact.Service.ChildSession
         private FormWindowState _windowStateBeforeMini;
         private bool _allowClose;
         private bool _isConnecting;
+        private IntPtr _sessionNotificationWindow;
+        private ChildSessionDesktop _desktop;
+        private uint? _disconnectingSession;
+        private TaskCompletionSource<bool> _remoteDisconnected;
+        private Task<object> _logoff;
+        private Task _shutdown;
         private string _statusMessage = "桌面分身宿主已初始化（默认托盘常驻运行）";
         private string _externalLeaseHolder;
         private TaskCompletionSource<bool> _loginTcs;
@@ -241,10 +247,9 @@ namespace BetterGenshinImpact.Service.ChildSession
             };
 
             var trayExitItem = new ToolStripMenuItem("完全退出桌面分身宿主");
-            trayExitItem.Click += delegate
+            trayExitItem.Click += async delegate
             {
-                _allowClose = true;
-                Close();
+                await HandleShutdownAsync();
             };
 
             _trayMenu.Items.Add(_trayToggleVisibleItem);
@@ -431,16 +436,13 @@ namespace BetterGenshinImpact.Service.ChildSession
             };
 
             _btnMute = CreateToolbarButton("🔇", 40);
-            _btnMute.Click += delegate
+            _btnMute.Click += async delegate
             {
                 _audioMuted = !_audioMuted;
                 _rdpHost.SetAudioMuted(_audioMuted);
                 UpdateToolbarButtonsVisualState();
-                if (_rdpHost.ConnectedState == 1)
-                {
-                    _rdpHost.ReconnectToChildSession(_desktopSize);
-                }
                 ShowInfoBar(_audioMuted ? "桌面分身已静音" : "已恢复桌面分身声音输出");
+                await ApplyRdpSettingsAsync();
             };
 
             _btnTopmost = CreateToolbarButton("📌", 40);
@@ -868,14 +870,11 @@ namespace BetterGenshinImpact.Service.ChildSession
             // 快捷键子菜单
             var menuShortcuts = new ToolStripMenuItem("快捷键") { Name = "MenuShortcuts", ForeColor = TextPrimary };
             var itemSendSysKeys = new ToolStripMenuItem("系统组合键发送到桌面分身") { Name = "SendSysKeys", ForeColor = TextPrimary };
-            itemSendSysKeys.Click += delegate
+            itemSendSysKeys.Click += async delegate
             {
                 _sendShortcutsToRemote = !_sendShortcutsToRemote;
                 _rdpHost.SetSendSystemShortcutsToRemote(_sendShortcutsToRemote);
-                if (_rdpHost.ConnectedState == 1)
-                {
-                    _rdpHost.ReconnectToChildSession(_desktopSize);
-                }
+                await ApplyRdpSettingsAsync();
             };
             var itemWinD = new ToolStripMenuItem("发送 Win + D 显示桌面") { ForeColor = TextPrimary };
             itemWinD.Click += delegate
@@ -959,15 +958,12 @@ namespace BetterGenshinImpact.Service.ChildSession
                 Tag = new Size(w, h),
                 ForeColor = TextPrimary
             };
-            item.Click += delegate
+            item.Click += async delegate
             {
                 _desktopSize = new Size(w, h);
-                if (_rdpHost.ConnectedState == 1)
-                {
-                    _rdpHost.ReconnectToChildSession(_desktopSize);
-                }
                 RefreshCenterCardUi();
                 ShowInfoBar(string.Format("桌面分身分辨率已切换为 {0} × {1}", w, h));
+                await ApplyRdpSettingsAsync();
             };
             parent.DropDownItems.Add(item);
         }
@@ -1266,6 +1262,67 @@ namespace BetterGenshinImpact.Service.ChildSession
             }
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (_responsiveReady) ApplyDisplayDpi((int)GetDpiForWindow(Handle));
+            RegisterSessionNotifications();
+        }
+
+        private void RegisterSessionNotifications()
+        {
+            // NOTIFY_FOR_ALL_SESSIONS，宿主窗口与子桌面分属两个 Windows 会话。
+            if (_sessionNotificationWindow == IntPtr.Zero && IsHandleCreated &&
+                ChildSessionNativeMethods.WTSRegisterSessionNotification(Handle, 1))
+                _sessionNotificationWindow = Handle;
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (_sessionNotificationWindow != IntPtr.Zero)
+            {
+                ChildSessionNativeMethods.WTSUnRegisterSessionNotification(_sessionNotificationWindow);
+                _sessionNotificationWindow = IntPtr.Zero;
+            }
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int DpiChanged = 0x02E0;
+            const int WmWtsSessionChange = 0x02B1;
+            const int RemoteDisconnect = 4, SessionLogon = 5, SessionLogoff = 6, SessionDesktopReady = 15;
+            base.WndProc(ref m);
+            if (m.Msg == DpiChanged && _responsiveReady)
+            {
+                ApplyDisplayDpi((int)(m.WParam.ToInt64() & 0xffff));
+            }
+            if (m.Msg == WmWtsSessionChange)
+            {
+                uint sid = unchecked((uint)m.LParam.ToInt64());
+                int change = m.WParam.ToInt32();
+                if (_remoteDisconnected != null && sid == _disconnectingSession &&
+                    (change == RemoteDisconnect || change == SessionLogoff))
+                {
+                    _remoteDisconnected.TrySetResult(change == RemoteDisconnect);
+                }
+                if (_desktop == null) return;
+                if (!_desktop.SessionId.HasValue && (change == SessionLogon || change == SessionDesktopReady))
+                {
+                    _desktop.Bind(ChildSessionNativeMethods.TryGetChildSessionId());
+                }
+                if (_desktop.SessionId == sid)
+                {
+                    if (change == SessionDesktopReady) _desktop.Complete(true);
+                    if (change == SessionLogoff)
+                    {
+                        _desktop.Complete(false);
+                        _desktop = null;
+                    }
+                }
+            }
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -1310,6 +1367,8 @@ namespace BetterGenshinImpact.Service.ChildSession
             }
 
             _cts.Cancel();
+            if (_desktop != null) _desktop.Complete(false);
+            if (_remoteDisconnected != null) _remoteDisconnected.TrySetResult(false);
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -1340,8 +1399,11 @@ namespace BetterGenshinImpact.Service.ChildSession
         private void OnRdpLoginCompleted(object sender, EventArgs e)
         {
             _isConnecting = false;
+            // 登录时远程桌面服务可能刚启动，窗口创建时注册失败则在这里补一次。
+            RegisterSessionNotifications();
             _rdpHost.SetInputBlocked(_watchModeEnabled);
             var sid = ChildSessionNativeMethods.TryGetChildSessionId();
+            if (_desktop != null) _desktop.Bind(sid);
             _statusMessage = string.Format(
                 "桌面分身已连接并完成登录 (SessionId={0}，{1})",
                 sid.HasValue ? sid.Value.ToString(CultureInfo.InvariantCulture) : "未知",
@@ -1354,9 +1416,20 @@ namespace BetterGenshinImpact.Service.ChildSession
             }
         }
 
+        private void ClearUnstartedDesktop()
+        {
+            if (_desktop != null && !_desktop.SessionId.HasValue &&
+                !ChildSessionNativeMethods.TryGetChildSessionId().HasValue)
+            {
+                _desktop.Complete(false);
+                _desktop = null;
+            }
+        }
+
         private void OnRdpConnectionFailed(object sender, ChildSessionConnectionFailedEventArgs e)
         {
             _isConnecting = false;
+            ClearUnstartedDesktop();
             _statusMessage = string.Format("RDP 连接失败: {0} (Code={1})", e.Message, e.ErrorCode);
             ShowInfoBar(_statusMessage);
             RefreshCenterCardUi();
@@ -1397,6 +1470,8 @@ namespace BetterGenshinImpact.Service.ChildSession
 
         public Task<bool> EnsureConnectedAsync()
         {
+            if (_shutdown != null || _cts.IsCancellationRequested || (_logoff != null && !_logoff.IsCompleted))
+                return Task.FromResult(false);
             return _connectionAttempt.Run(ConnectOnceAsync);
         }
 
@@ -1444,6 +1519,13 @@ namespace BetterGenshinImpact.Service.ChildSession
             await RunOnUiThreadAsync(() =>
             {
                 _isConnecting = true;
+                // 会话号可能先于登录通知可用，必须在启动 ActiveX 前开始保护。
+                // 重连已有分身时 Windows 不会再发一次 DesktopReady。
+                if (!ChildSessionNativeMethods.TryGetChildSessionId().HasValue)
+                {
+                    if (_desktop != null) _desktop.Complete(false);
+                    _desktop = new ChildSessionDesktop();
+                }
                 _statusMessage = "正在连接本地远程桌面 (Child Session)...";
                 RefreshCenterCardUi();
                 try
@@ -1453,6 +1535,7 @@ namespace BetterGenshinImpact.Service.ChildSession
                 catch (Exception ex)
                 {
                     _isConnecting = false;
+                    ClearUnstartedDesktop();
                     _statusMessage = "发起连接失败: " + ex.GetBaseException().Message;
                     RefreshCenterCardUi();
                     loginTcs.TrySetResult(false);
@@ -1471,6 +1554,7 @@ namespace BetterGenshinImpact.Service.ChildSession
                     : "连接本地远程桌面超时 (60s): " + summary;
                 await RunOnUiThreadAsync(() =>
                 {
+                    ClearUnstartedDesktop();
                     RefreshCenterCardUi();
                     return false;
                 });
@@ -1613,6 +1697,7 @@ namespace BetterGenshinImpact.Service.ChildSession
                     { "enabled", enabled },
                     { "childSessionId", sessionId.HasValue ? (object)sessionId.Value : null },
                     { "connectedState", _rdpHost.ConnectedState },
+                    { "desktopWaitMs", _desktop == null ? 0 : _desktop.RemainingMs },
                     { "isVisible", !_isHiddenToTray && Visible },
                     { "trayMode", _isHiddenToTray },
                     { "watchMode", _watchModeEnabled },
@@ -1645,6 +1730,7 @@ namespace BetterGenshinImpact.Service.ChildSession
             {
                 { "ok", connected && sessionId.HasValue },
                 { "childSessionId", sessionId.HasValue ? (object)sessionId.Value : null },
+                { "desktopWaitMs", await RunOnUiThreadAsync(() => _desktop == null ? 0 : _desktop.RemainingMs) },
                 { "statusText", _statusMessage }
             };
         }
@@ -1654,57 +1740,95 @@ namespace BetterGenshinImpact.Service.ChildSession
             string caller = SimpleJson.GetString(root, "caller", "external");
             bool disconnectRdp = SimpleJson.GetBool(root, "disconnectRdpView", true);
 
-            _externalLeaseHolder = caller;
-            if (disconnectRdp)
+            return await RunOnUiThreadAsync(async () =>
             {
-                await RunOnUiThreadAsync(() =>
+                if (disconnectRdp)
                 {
-                    _rdpHost.DisconnectSession();
+                    if (!await ReleaseViewAsync(caller))
+                        return new Dictionary<string, object> { { "ok", false } };
                     _statusMessage = string.Format(
                         "已暂时释放 RDP 画面连接，供外部程序 [{0}] 连接使用（Child Session 保持存活）",
                         caller);
-                    RefreshCenterCardUi();
-                    return true;
-                });
-            }
-            else
-            {
-                await RunOnUiThreadAsync(() =>
-                {
-                    _statusMessage = string.Format("已将桌面分身控制权让渡给外部程序 [{0}]", caller);
-                    RefreshCenterCardUi();
-                    return true;
-                });
-            }
-
-            var sid = ChildSessionNativeMethods.TryGetChildSessionId();
-            bool disconnected = !disconnectRdp;
-            for (int attempt = 0; disconnectRdp && attempt < 40; attempt++)
-            {
-                if (await RunOnUiThreadAsync(() => _rdpHost.ConnectedState == 0))
-                {
-                    disconnected = true;
-                    break;
                 }
-                await Task.Delay(100);
-            }
-            return new Dictionary<string, object>
+                else
+                {
+                    _externalLeaseHolder = caller;
+                    _statusMessage = string.Format("已将桌面分身控制权让渡给外部程序 [{0}]", caller);
+                }
+                RefreshCenterCardUi();
+                var sid = ChildSessionNativeMethods.TryGetChildSessionId();
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "childSessionId", sid.HasValue ? (object)sid.Value : null },
+                    { "externalLeaseHolder", _externalLeaseHolder },
+                    { "statusText", _statusMessage }
+                };
+            }).Unwrap();
+        }
+
+        private async Task ApplyRdpSettingsAsync()
+        {
+            // 设置先更新，等桌面就绪后使用最后的设置重连一次，不打断正在借用的桌面。
+            if (_rdpHost.ConnectedState != 1 || !string.IsNullOrEmpty(_externalLeaseHolder))
+                return;
+            try
             {
-                { "ok", disconnected },
-                { "childSessionId", sid.HasValue ? (object)sid.Value : null },
-                { "externalLeaseHolder", _externalLeaseHolder },
-                { "statusText", _statusMessage }
-            };
+                if (await ReleaseViewAsync(null) && string.IsNullOrEmpty(_externalLeaseHolder))
+                    await EnsureConnectedAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowInfoBar("RDP 自动重新连接失败：" + ex.GetBaseException().Message);
+            }
+        }
+
+        private async Task<bool> ReleaseViewAsync(string caller)
+        {
+            var sid = ChildSessionNativeMethods.TryGetChildSessionId();
+            if (!sid.HasValue || !await CanDisconnectAsync(sid.Value) ||
+                _remoteDisconnected != null || (_logoff != null && !_logoff.IsCompleted))
+                return false;
+            if (caller != null) _externalLeaseHolder = caller;
+            else if (!string.IsNullOrEmpty(_externalLeaseHolder)) return false;
+            if (_rdpHost.ConnectedState == 0) return true;
+
+            // ActiveX 先报告断开，Windows 稍后才允许下一条 RDP 连接进入此会话。
+            _disconnectingSession = sid;
+            _remoteDisconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                _rdpHost.DisconnectSession();
+                var signal = _remoteDisconnected.Task;
+                // 高负载下服务端断开曾耗时 8 秒以上，正常情况下收到通知立即继续。
+                var limit = Task.Delay(12000);
+                if (await Task.WhenAny(signal, Task.Delay(4000)) != signal)
+                {
+                    // 窗口重建或通知丢失时，只有 Windows 确认断开才允许交接。
+                    bool disconnected = await Task.Run(() => ChildSessionNativeMethods.IsSessionDisconnected(sid.Value));
+                    if (!disconnected && await Task.WhenAny(signal, limit) != signal)
+                        return false;
+                }
+                if (signal.IsCompleted && !await signal) return false;
+                while (_rdpHost.ConnectedState != 0 && !limit.IsCompleted)
+                    await Task.Delay(50);
+                return !_cts.IsCancellationRequested && _shutdown == null && _rdpHost.ConnectedState == 0 &&
+                    ChildSessionNativeMethods.TryGetChildSessionId() == sid;
+            }
+            finally
+            {
+                _remoteDisconnected = null;
+                _disconnectingSession = null;
+            }
         }
 
         private async Task<object> HandleReconnectAfterExternalAsync(Dictionary<string, object> root)
         {
-            // 归还后的连接重试仍由借用方负责，成功前保留标记，避免监督器抢先恢复会话。
+            // 归还后只走一次连接流程，成功前保留借用标记，避免监督器抢先恢复会话。
             await RunOnUiThreadAsync(() =>
             {
                 _statusMessage = "外部程序已归还本地远程桌面，正在恢复常驻 RDP 连接...";
                 RefreshCenterCardUi();
-                _rdpHost.ReconnectToChildSession(_desktopSize);
                 return true;
             });
 
@@ -1827,31 +1951,47 @@ namespace BetterGenshinImpact.Service.ChildSession
             return await BuildStatusPayloadAsync();
         }
 
-        private async Task<object> HandleLogoffAsync()
+        // 断开 ActiveX 本身就会移除 RdpIdd，等到 WTSLogoffSession 前才检查已经太晚。
+        private async Task<bool> CanDisconnectAsync(uint sid)
         {
-            await RunOnUiThreadAsync(() =>
-            {
-                try
-                {
-                    _rdpHost.DisconnectSession();
-                }
-                catch
-                {
-                }
-                return true;
-            });
+            var desktop = _desktop;
+            if (desktop != null) desktop.Bind(sid);
+            if (desktop != null && (!await desktop.WaitAsync() || desktop != _desktop || desktop.SessionId != sid))
+                return false;
+            return !_cts.IsCancellationRequested && _shutdown == null &&
+                ChildSessionNativeMethods.TryGetChildSessionId() == sid;
+        }
 
-            var terminatedId = await Task.Run(() => ChildSessionNativeMethods.TerminateChildSession(true));
+        private Task<object> HandleLogoffAsync()
+        {
+            return RunOnUiThreadAsync(() =>
+            {
+                if (_logoff == null || _logoff.IsCompleted) _logoff = LogoffWhenReadyAsync();
+                return _logoff;
+            }).Unwrap();
+        }
+
+        private async Task<object> LogoffWhenReadyAsync()
+        {
+            var sid = ChildSessionNativeMethods.TryGetChildSessionId();
+            // 先让调用方保存本次注销的 Task，再进入可能处理窗口消息的 ActiveX。
+            await Task.Yield();
+            if (!sid.HasValue || !await CanDisconnectAsync(sid.Value) || _remoteDisconnected != null)
+                return new Dictionary<string, object> { { "ok", false } };
+            try
+            {
+                _rdpHost.DisconnectSession();
+            }
+            catch
+            {
+                // ActiveX 已失联时仍需按原会话号交给 Windows 注销。
+            }
+            var terminatedId = await Task.Run(() => ChildSessionNativeMethods.TerminateChildSession(sid.Value, true));
             _statusMessage = !terminatedId.HasValue
                 ? "当前无活动的桌面分身会话"
                 : string.Format("已注销桌面分身会话 {0}", terminatedId.Value);
 
-            await RunOnUiThreadAsync(() =>
-            {
-                RefreshCenterCardUi();
-                return true;
-            });
-
+            RefreshCenterCardUi();
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -1860,22 +2000,27 @@ namespace BetterGenshinImpact.Service.ChildSession
             };
         }
 
-        private async Task<object> HandleShutdownAsync()
+        private async Task CloseAfterDesktopReadyAsync()
         {
-            var unused = Task.Run(async () =>
+            await Task.Delay(150); // 先让 HTTP 线程发送回执。
+            var desktop = _desktop;
+            if (desktop != null) await desktop.WaitAsync();
+            if (_cts.IsCancellationRequested) return;
+            _allowClose = true;
+            Close();
+        }
+
+        private Task<object> HandleShutdownAsync()
+        {
+            return RunOnUiThreadAsync<object>(() =>
             {
-                await Task.Delay(150);
-                await RunOnUiThreadAsync(() =>
+                if (_shutdown == null) _shutdown = CloseAfterDesktopReadyAsync();
+                return new Dictionary<string, object>
                 {
-                    _allowClose = true;
-                    Close();
-                    return true;
-                });
-            });
-            return await Task.FromResult<object>(new Dictionary<string, object>
-            {
-                { "ok", true },
-                { "message", "宿主正在退出" }
+                    { "ok", true },
+                    { "desktopWaitMs", _desktop == null ? 0 : _desktop.RemainingMs },
+                    { "message", "宿主正在退出" }
+                };
             });
         }
 

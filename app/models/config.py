@@ -21,7 +21,9 @@
 
 import calendar
 import json
+import os
 from datetime import datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from typing import Any
 
 from app.utils import get_logger
@@ -42,7 +44,6 @@ from .ConfigBase import (
     EmulatorPathValidator,
     EncryptValidator,
     FileValidator,
-    FolderValidator,
     JSONValidator,
     MultipleConfig,
     MultipleOptionsValidator,
@@ -56,7 +57,7 @@ from .ConfigBase import (
     ValidatorBase,
     VirtualConfigValidator,
 )
-from .schema import GeneralConfig_Script, TagItem
+from .general_paths import pasted_path
 
 logger = get_logger("配置模型")
 
@@ -322,6 +323,10 @@ class QueueConfig(ConfigBase):
         self.Info_ScriptAfterTask = ConfigItem(
             "Info", "ScriptAfterTask", "", FileValidator()
         )
+        ## 非交互恢复脚本可在手动停止时执行，并等待恢复请求提交完毕。
+        self.Info_RunAfterScriptOnStop = ConfigItem(
+            "Info", "RunAfterScriptOnStop", False, BoolValidator()
+        )
 
         ## Data ------------------------------------------------------------
         ## 上次定时启动时间
@@ -529,6 +534,24 @@ def _migrate_push_log_mode(data: dict) -> None:
         notify.pop("PushLogEnabled", None)
 
 
+class GeneralWorkingDirectoryValidator(ValidatorBase):
+    """启动进程的 cwd 只需是已有目录；留空沿用程序目录。"""
+
+    def validate(self, value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        return value == "" or (
+            value == pasted_path(value) and Path(value).is_absolute() and Path(value).is_dir()
+        )
+
+    def correct(self, value: Any) -> str:
+        if isinstance(value, str):
+            directory = os.path.expandvars(pasted_path(value))
+            if self.validate(directory):
+                return directory
+        raise ValueError("工作目录必须是已存在的绝对目录，或留空使用程序目录")
+
+
 class GeneralRecoveryListValidator(ValidatorBase):
     """复用清单契约校验，错误配置不得静默清空后退回原清理方式。"""
 
@@ -539,6 +562,8 @@ class GeneralRecoveryListValidator(ValidatorBase):
         if not isinstance(value, list):
             return False
         try:
+            from .schema import GeneralConfig_Script
+
             GeneralConfig_Script.model_validate({self.field: value})
             return True
         except ValueError:
@@ -574,7 +599,7 @@ class GeneralConfig(ConfigBase):
         self.Script_Arguments = ConfigItem("Script", "Arguments", "")
         ## 原生启动工作目录；留空使用程序目录
         self.Script_WorkingDirectory = ConfigItem(
-            "Script", "WorkingDirectory", "", FolderValidator()
+            "Script", "WorkingDirectory", "", GeneralWorkingDirectoryValidator()
         )
         ## 首轮也使用有序启动清单
         self.Script_UseLaunchListOnFirstRun = ConfigItem(
@@ -705,6 +730,14 @@ class GeneralConfig(ConfigBase):
         self.Run_HardTimeLimit = ConfigItem(
             "Run", "HardTimeLimit", 120, RangeValidator(1, 9999)
         )
+        ## 单次实际运行时限。0 保留旧配置的日志监控和独立补跑预算。
+        self.Run_AttemptTimeLimit = ConfigItem(
+            "Run", "AttemptTimeLimit", 0, RangeValidator(0, 9999)
+        )
+        ## 每账号每日启动次数，失败和手动调度均计入。
+        self.Run_DailyStartLimit = ConfigItem(
+            "Run", "DailyStartLimit", 0, RangeValidator(0, 9999)
+        )
         ## 代理次数限制
         self.Run_ProxyTimesLimit = ConfigItem(
             "Run", "ProxyTimesLimit", 0, RangeValidator(0, 9999)
@@ -713,7 +746,7 @@ class GeneralConfig(ConfigBase):
         self.Run_RunTimesLimit = ConfigItem(
             "Run", "RunTimesLimit", 3, RangeValidator(1, 9999)
         )
-        ## 运行时间限制（分钟）
+        ## 有日志时允许停滞的分钟数
         self.Run_RunTimeLimit = ConfigItem(
             "Run", "RunTimeLimit", 10, RangeValidator(1, 9999)
         )
@@ -824,6 +857,7 @@ class ToolsConfig(ConfigBase):
 
     def game_sign_status(self) -> str:
         """游戏社区状态标签"""
+        from .schema import TagItem
 
         if not self.get("GameSign", "Enabled"):
             return TagItem(text="未启用", color="gray").model_dump_json()

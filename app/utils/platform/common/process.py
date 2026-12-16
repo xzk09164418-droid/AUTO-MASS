@@ -174,6 +174,14 @@ class NativeWindowsProcess:
     def terminate(self) -> None:
         self._process.terminate()
 
+    def terminate_and_wait(self, timeout: float) -> None:
+        """在工作线程使用创建时保留的句柄等待终止，不按 PID 重新开句柄。"""
+        self.terminate()
+        try:
+            self._process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass  # 调用方按原流程复查并清理进程树。
+
     async def wait(self) -> int:
         return await asyncio.to_thread(self._process.wait)
 
@@ -561,7 +569,7 @@ class ProcessManager:
     async def _kill(self) -> None:
         """停止监视器并中止所有跟踪的进程（按需求执行 taskkill /F /T 强杀 3 遍）"""
 
-        if self.target_process is not None:
+        if self.target_process is not None and self.target_process.is_running():
             target_pid = self.target_process.pid
             await self._force_taskkill_three_times(target_pid)
             if self.target_process.is_running():

@@ -1,8 +1,4 @@
-"""脚本启动程序的图标：从 exe 取出 256×256 图标，供录像带上的图标唱片使用。
-
-QML 里用 ``image://exeicon/<encodeURIComponent(路径)>`` 引用。图标同时缓存到
-``config/QtIconCache/<路径哈希>.png``：程序移动或暂时不可访问时，录像带上仍保留上次的图标。
-"""
+"""脚本启动程序的图标。后台提取后向 QML 提供 PNG 地址，程序移动后仍可读取上次的磁盘缓存。"""
 
 from __future__ import annotations
 
@@ -10,11 +6,21 @@ import ctypes
 import hashlib
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from queue import Queue
+from threading import Thread
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import (
+    Property,
+    QBuffer,
+    QIODevice,
+    QObject,
+    QSaveFile,
+    Qt,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtQuick import QQuickImageProvider
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 CACHE_DIR = ROOT_DIR / "config" / "QtIconCache"
@@ -45,21 +51,32 @@ def extract_icon(path: str, size: int = ICON_SIZE) -> QImage:
         user32.DestroyIcon(icons[0])
 
 
-def icon_for(path: str) -> QImage:
-    """先从程序本身取，取不到再用缓存；取到后更新缓存。"""
+def _png_url(image: QImage) -> str:
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not image.save(buffer, "PNG"):
+        return ""
+    return "data:image/png;base64," + bytes(buffer.data().toBase64()).decode("ascii")
 
+
+def _icon_url(path: str) -> str:
     image = extract_icon(path)
     cache = _cache_file(path)
-    if not image.isNull():
-        try:
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            image.save(str(cache), "PNG")
-        except OSError:
-            pass
-        return image
-    if cache.exists():
-        return QImage(str(cache))
-    return QImage()
+    local_url = QUrl.fromLocalFile(str(cache)).toString()
+    if image.isNull():
+        return "" if QImage(str(cache)).isNull() else local_url
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        output = QSaveFile(str(cache))
+        if (
+            output.open(QIODevice.OpenModeFlag.WriteOnly)
+            and image.save(output, "PNG")
+            and output.commit()
+        ):
+            return local_url
+    except OSError:
+        pass
+    return _png_url(image)
 
 
 def placeholder_icon() -> QImage:
@@ -79,14 +96,22 @@ def placeholder_icon() -> QImage:
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
     frame = QPainterPath()
-    frame.moveTo(9 * k, 2 * k); frame.lineTo(38 * k, 2 * k); frame.lineTo(38 * k, 26 * k)
-    frame.moveTo(26 * k, 38 * k); frame.lineTo(2 * k, 38 * k); frame.lineTo(2 * k, 9 * k); frame.lineTo(9 * k, 2 * k)
+    frame.moveTo(9 * k, 2 * k)
+    frame.lineTo(38 * k, 2 * k)
+    frame.lineTo(38 * k, 26 * k)
+    frame.moveTo(26 * k, 38 * k)
+    frame.lineTo(2 * k, 38 * k)
+    frame.lineTo(2 * k, 9 * k)
+    frame.lineTo(9 * k, 2 * k)
     p.drawPath(frame)
     pen.setWidthF(3.25 * k)
     p.setPen(pen)
     a = QPainterPath()
-    a.moveTo(10 * k, 31 * k); a.lineTo(20 * k, 9 * k); a.lineTo(30 * k, 31 * k)
-    a.moveTo(14.5 * k, 23 * k); a.lineTo(25.5 * k, 23 * k)
+    a.moveTo(10 * k, 31 * k)
+    a.lineTo(20 * k, 9 * k)
+    a.lineTo(30 * k, 31 * k)
+    a.moveTo(14.5 * k, 23 * k)
+    a.lineTo(25.5 * k, 23 * k)
     p.drawPath(a)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor("#e8701f"))
@@ -95,28 +120,69 @@ def placeholder_icon() -> QImage:
     return image
 
 
-class ExeIconProvider(QQuickImageProvider):
-    def __init__(self) -> None:
-        super().__init__(QQuickImageProvider.ImageType.Image)
-        self._memory: dict[str, QImage] = {}
+class _IconSource(QObject):
+    changed = Signal()
 
-    def requestImage(self, id_: str, size: QSize, requested: QSize) -> QImage:  # noqa: N802
-        # 增强录像盒已有格位标志；提取失败时留出透明窗口显示它。
-        cassette = id_.startswith("cassette/")
-        path = unquote(id_[len("cassette/"):] if cassette else id_)
-        image = self._memory.get(id_)
-        if image is None:
-            image = icon_for(path)
-            if image.isNull():
-                if cassette:
-                    image = QImage(1, 1, QImage.Format.Format_ARGB32_Premultiplied)
-                    image.fill(Qt.GlobalColor.transparent)
-                else:
-                    image = placeholder_icon()
-            self._memory[id_] = image
-        if size is not None:
-            size.setWidth(image.width())
-            size.setHeight(image.height())
-        if requested.isValid() and requested.width() > 0 and requested.height() > 0:
-            return image.scaled(requested, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        return image
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        self.source = ""
+
+    @Property(str, notify=changed)
+    def url(self) -> str:
+        return self.source
+
+
+class ExeIconCache(QObject):
+    """让 Qt 图片线程只读取普通图片，切页清理贴图时不需要取得 Python 锁。"""
+
+    _resolved = Signal(str, str)
+
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        self._icons: dict[str, _IconSource] = {}
+        self._pending: Queue[str | None] = Queue()
+        self._closed = False
+        self._worker: Thread | None = None
+        self._placeholder = _png_url(placeholder_icon())
+        self._resolved.connect(self._publish, Qt.ConnectionType.QueuedConnection)
+        parent.destroyed.connect(self.close)
+
+    @Property(str, constant=True)
+    def placeholder(self) -> str:
+        return self._placeholder
+
+    @Slot(str, result=QObject)
+    def lookup(self, path: str) -> QObject:
+        if path not in self._icons:
+            self._icons[path] = _IconSource(self)
+            if not self._closed:
+                self._pending.put(path)
+                if self._worker is None:
+                    self._worker = Thread(
+                        target=self._load, name="Qt exe icons", daemon=True
+                    )
+                    self._worker.start()
+        return self._icons[path]
+
+    def _load(self) -> None:
+        while not self._closed:
+            path = self._pending.get()
+            if path is None:
+                return
+            try:
+                url = _icon_url(path)
+            except (OSError, ValueError):
+                url = ""
+            if url and not self._closed:
+                self._resolved.emit(path, url)
+
+    @Slot(str, str)
+    def _publish(self, path: str, url: str) -> None:
+        icon = self._icons[path]
+        icon.source = url
+        icon.changed.emit()
+
+    @Slot()
+    def close(self) -> None:
+        self._closed = True
+        self._pending.put(None)

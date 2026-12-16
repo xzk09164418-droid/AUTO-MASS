@@ -8,6 +8,12 @@ Item {
     id: scaleBar
     property int pages: 1
     property int pageIndex: 0
+    signal turned()
+    function turnTo(page) {
+        if (page === pageIndex) return
+        pageIndex = page
+        turned()
+    }
     property real visualPage: pageIndex
     onPagesChanged: pageIndex = Math.max(0, Math.min(pageIndex, pages - 1))
 
@@ -27,7 +33,7 @@ Item {
         wheelRemainder += delta
         const steps = Math.trunc(wheelRemainder)
         wheelRemainder -= steps
-        pageIndex = Math.max(0, Math.min(pages - 1, pageIndex - steps))
+        turnTo(Math.max(0, Math.min(pages - 1, pageIndex - steps)))
         resetWheel.restart()
         return true
     }
@@ -74,7 +80,7 @@ Item {
             C.ToolTip.visible: hovered && !current
             C.ToolTip.delay: 300
             C.ToolTip.text: "第 " + number + " 页"
-            onClicked: scaleBar.pageIndex = number - 1
+            onClicked: scaleBar.turnTo(number - 1)
             contentItem: Item {
                 Text {
                     x: Math.max(0, Math.min(scaleBar.width - width, tick.center - width / 2)) - tick.x

@@ -208,7 +208,8 @@ class GeneralManager(ScriptManagerBase):
         )
 
     async def main_task(self):
-
+        self._cleanup_error = ""
+        self._cleanup_script_completed = False
         self.check_result = await self.check()
         if self.check_result != "Pass":
             logger.warning(f"未通过配置检查: {self.check_result}")
@@ -271,6 +272,16 @@ class GeneralManager(ScriptManagerBase):
             )
 
             await self.run_user_task(current_user, task)
+            if cleanup_error := getattr(task, "_cleanup_error", ""):
+                self._cleanup_error = str(cleanup_error)
+                users = self.script_info.user_list
+                index = self.script_info.current_index
+                self._cleanup_script_completed = (
+                    bool(getattr(task, "run_book", False))
+                    and index == len(users) - 1
+                    and all(user.status in ("完成", "跳过") for user in users[:index])
+                )
+                break
 
     async def final_task(self):
         """运行结束后的收尾工作（不进行任何外部配置文件恢复或回写）"""
@@ -291,19 +302,24 @@ class GeneralManager(ScriptManagerBase):
 
         logger.info("通用脚本任务已结束, 开始执行后续操作")
 
-        await Config.ScriptConfig[uuid.UUID(self.script_info.script_id)].unlock()
+        script_config = Config.ScriptConfig[uuid.UUID(self.script_info.script_id)]
+        await script_config.unlock()
         logger.success(f"已解锁脚本配置 {self.script_info.script_id}")
+
+        if self.task_info.mode == "AutoProxy":
+            await script_config.UserData.load(await self.user_config.toDict())
+            await Config.ScriptConfig.save()
 
         if getattr(self.task_info, "manual_pause_requested", False):
             self.script_info.status = "已暂停"
             return
 
-        if self.task_info.mode == "AutoProxy":
-            await Config.ScriptConfig[
-                uuid.UUID(self.script_info.script_id)
-            ].UserData.load(await self.user_config.toDict())
-            await Config.ScriptConfig.save()
+        if self._cleanup_error:
+            self.task_info.cleanup_failure_script_id = self.script_info.script_id
+            self.task_info.cleanup_failure_reason = self._cleanup_error
+            self.task_info.cleanup_failure_script_completed = self._cleanup_script_completed
 
+        if self.task_info.mode == "AutoProxy":
             summary = self.collect_user_results()
 
             title = f"{datetime.now().strftime('%m-%d')} | {self.script_info.name or '空白'}的{TASK_MODE_ZH[self.task_info.mode]}任务报告"
@@ -331,7 +347,9 @@ class GeneralManager(ScriptManagerBase):
                     ),
                 )
 
-        self.script_info.status = "完成"
+        self.script_info.status = (
+            "异常" if self._cleanup_error and not self._cleanup_script_completed else "完成"
+        )
 
     async def on_crash(self, e: Exception):
 

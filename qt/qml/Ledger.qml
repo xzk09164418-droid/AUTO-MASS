@@ -23,7 +23,7 @@ Item {
         "probing": "LINK // PROBING",
         "starting": "LINK // BOOTING",
         "ready": "LINK // ESTABLISHED",
-        "error": "LINK // FAILED"
+        "error": "DESKTOP // IN USE"
     })
     readonly property color statusColor: backendStatus === "ready" ? Theme.success
         : backendStatus === "error" ? Theme.error

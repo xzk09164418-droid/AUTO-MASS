@@ -42,6 +42,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.models.general_paths import pasted_path, validate_cleanup_target
 from app.utils.constants import (
     BASE_INDEPENDENT,
     BASE_NATIVE,
@@ -924,6 +925,9 @@ class QueueConfig_Info(_SchemaModel):
     ScriptAfterTask: Optional[str] = Field(
         default=None, description="队列运行后脚本路径"
     )
+    RunAfterScriptOnStop: Optional[bool] = Field(
+        default=None, description="停止队列时仍执行并等待非交互收尾脚本"
+    )
 
 
 class QueueConfig(_SchemaModel):
@@ -1039,16 +1043,16 @@ class GeneralOwnershipAnswerIn(_SchemaModel):
 
 
 class GeneralTaskKillData(_SchemaModel):
-    Name: str = Field(min_length=1, description="精确匹配的进程名")
-    Path: str = Field(min_length=1, description="精确匹配的可执行文件绝对路径")
+    Name: str = Field(min_length=1, description="忽略大小写匹配完整进程名称")
+    Path: str = Field(description="绝对文件或目录路径，显式留空时仅按名称匹配")
+    NameMode: Literal["Wildcard", "Regex"] = Field(default="Wildcard", description="名称通配或正则")
+    Directory: bool = Field(default=False, description="匹配此目录及其所有子目录内的程序")
 
     @model_validator(mode="after")
     def validate_target(self) -> "GeneralTaskKillData":
-        path = PureWindowsPath(self.Path)
-        if not path.is_absolute() or any(c in self.Path for c in '*?"'):
-            raise ValueError("清理路径必须是无通配符的完整绝对路径")
-        if path.name.casefold() != self.Name.casefold():
-            raise ValueError("进程名必须与清理路径的文件名一致")
+        self.Name = self.Name.strip()
+        self.Path = pasted_path(self.Path)
+        validate_cleanup_target(self.Name, self.Path, self.NameMode, self.Directory)
         return self
 
 
@@ -1061,6 +1065,10 @@ class GeneralRestartData(_SchemaModel):
 
     @model_validator(mode="after")
     def validate_entry(self) -> "GeneralRestartData":
+        self.Path = pasted_path(self.Path)
+        self.WorkingDirectory = pasted_path(self.WorkingDirectory)
+        if not self.Path:
+            raise ValueError("请填写启动程序的绝对路径")
         for path in (self.Path, self.WorkingDirectory):
             if path and (
                 not PureWindowsPath(path).is_absolute() or any(c in path for c in '*?"')
@@ -1096,6 +1104,12 @@ class GeneralConfig_Script(_SchemaModel):
     WorkingDirectory: Optional[str] = Field(
         default=None, description="工作目录，留空使用程序目录"
     )
+
+    @field_validator("WorkingDirectory")
+    @classmethod
+    def normalize_working_directory(cls, value: str | None) -> str | None:
+        return pasted_path(value) if value is not None else None
+
     UseLaunchListOnFirstRun: Optional[bool] = Field(
         default=None, description="首轮也按有序启动清单执行"
     )
@@ -1178,8 +1192,17 @@ class GeneralConfig_Run(_SchemaModel):
         le=9999,
         description="单账号运行总时限（分钟），包含等待和全部重试",
     )
+    AttemptTimeLimit: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=9999,
+        description="单次运行时限（分钟）；启用后，补跑也计入单账号总时限。0 沿用原有时限策略",
+    )
+    DailyStartLimit: Optional[int] = Field(
+        default=None, ge=0, le=9999, description="每账号每日调度启动上限，含失败和手动运行；0 不限"
+    )
     ProxyTimesLimit: Optional[int] = Field(default=None, description="每日代理次数限制")
-    RunTimesLimit: Optional[int] = Field(default=None, description="重试次数限制")
+    RunTimesLimit: Optional[int] = Field(default=None, description="常规尝试次数（含首次）")
     RunTimeLimit: Optional[int] = Field(default=None, description="日志超时限制")
 
 

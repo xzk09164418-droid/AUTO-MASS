@@ -137,7 +137,4 @@ QtObject {
     function affected() {
         return host.runLocked;
     }
-    function changed() {
-        archive.edits++;
-    }
 }

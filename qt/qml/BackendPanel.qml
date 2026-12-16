@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import QtQuick.Controls.Basic
 import "."
 
@@ -10,16 +11,29 @@ Item {
     property bool everReady: false
     readonly property string status: backend ? backend.status : ""
     readonly property bool isError: status === "error"
-    readonly property bool shown: !!backend && status !== "" && status !== "ready"
-    readonly property bool blocking: !everReady
-    property bool logsOpen: isError
+    readonly property var prompt: backend ? backend.desktopPrompt : null
+    readonly property bool asking: isError && prompt?.mode === "ask"
+    readonly property int remaining: prompt?.seconds ?? 0
+    readonly property string countdown: Math.floor(remaining / 60) + ":" + String(remaining % 60).padStart(2, "0")
+    readonly property bool shown: !!backend && status !== "" && status !== "ready" && status !== "closing"
+    readonly property bool blocking: !everReady || isError
+    property bool logsOpen: false
+
+    function beginCountdown() {
+        if (asking && visible && Window.window?.visible && Window.window.visibility !== Window.Minimized)
+            prompt.presented()
+    }
+    onVisibleChanged: if (visible) Qt.callLater(beginCountdown)
+    onAskingChanged: if (asking) Qt.callLater(beginCountdown)
+    Component.onCompleted: Qt.callLater(beginCountdown)
 
     onStatusChanged: {
         if (status === "ready") everReady = true
-        if (status === "error") logsOpen = true
+        if (status === "error") logsOpen = false
     }
 
     visible: opacity > 0
+    enabled: shown
     opacity: shown ? 1 : 0
     Behavior on opacity { NumberAnimation { duration: shown ? 300 : 200 } }
 
@@ -57,7 +71,7 @@ Item {
             Row {
                 spacing: 12
                 Text {
-                    text: root.isError ? "X-ERR" : "X-000"
+                    text: root.isError ? "RDP" : "X-000"
                     color: root.isError ? Theme.error : Theme.muted
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -65,7 +79,7 @@ Item {
                     font.letterSpacing: 2
                 }
                 Text {
-                    text: "BACKEND // LINK"
+                    text: root.isError ? "DESKTOP // IN USE" : "BACKEND // LINK"
                     color: Theme.muted
                     font.family: Theme.font
                     font.pixelSize: 12
@@ -74,9 +88,12 @@ Item {
             }
 
             Text {
-                text: root.status === "probing" ? qsTr("正在连接后端")
+                text: !root.isError && root.backend?.message ? root.backend.message
+                    : root.status === "probing" ? qsTr("正在连接后端")
                     : root.status === "starting" ? qsTr("正在启动后端")
-                    : qsTr("后端连接失败")
+                    : root.asking ? qsTr("是否注销被其他程序占用的子桌面？")
+                    : root.prompt?.mode === "auto" ? qsTr("正在释放子桌面并重新连接")
+                    : qsTr("等待手动释放桌面分身")
                 color: Theme.ink
                 font.family: Theme.font
                 font.pixelSize: 24
@@ -124,7 +141,9 @@ Item {
                     y: 10
                     width: parent.width - 28
                     wrapMode: Text.Wrap
-                    text: root.backend ? root.backend.message : ""
+                    text: root.asking
+                        ? qsTr("注销会关闭子桌面内的所有程序，未保存的内容可能丢失。\n\n%1 后自动注销并重连。关闭或最小化窗口会立即处理。选择“否”可取消自动注销。").arg(root.countdown)
+                        : root.backend ? root.backend.message : ""
                     color: Theme.ink
                     font.family: Theme.font
                     font.pixelSize: 14
@@ -179,7 +198,24 @@ Item {
             }
 
             Row {
-                visible: root.isError
+                visible: root.asking
+                spacing: 12
+                RhineButton {
+                    objectName: "desktopAuto"
+                    text: qsTr("是，注销并重连")
+                    danger: true
+                    onClicked: root.prompt.answer(true)
+                }
+                RhineButton {
+                    objectName: "desktopManual"
+                    text: qsTr("否，我来处理")
+                    primary: true
+                    onClicked: root.prompt.answer(false)
+                }
+            }
+
+            Row {
+                visible: root.isError && !root.asking
                 spacing: 12
                 Rectangle {
                     width: retryText.implicitWidth + 40
@@ -188,7 +224,7 @@ Item {
                     Text {
                         id: retryText
                         anchors.centerIn: parent
-                        text: qsTr("重新连接")
+                        text: qsTr("重新检查")
                         color: Theme.paper
                         font.family: Theme.font
                         font.pixelSize: 14

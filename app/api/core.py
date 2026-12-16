@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from app.api.ws_command import ws_command
 from app.core import Config, TaskManager
+from app.core.desktop_runtime import acknowledge_clean_exit
 from app.core.lifecycle import ShutdownCoordinator
 from app.core.ws import MainConnection, Publisher, protocol
 from app.models.schema import *
@@ -168,6 +169,7 @@ async def _shutdown_backend() -> None:
     # 避免前端在清理未完成时就认为可以退出
     try:
         await ShutdownCoordinator.run_teardown()
+        await asyncio.to_thread(acknowledge_clean_exit)
     except Exception as e:
         logger.opt(exception=True).error(
             f"后端清理失败，取消发送退出信号: {type(e).__name__}: {e}"

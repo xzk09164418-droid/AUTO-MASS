@@ -227,6 +227,7 @@ C.AbstractButton {
         id: cap
         parent: field.card
         visible: menu.visible
+        enabled: field.expanded
         z: menu.z
         x: menu.x
         y: field.fieldY

@@ -7,7 +7,12 @@ Item {
     id: disc
     property string path: ""
     property string artwork: ""
-    readonly property string source: artwork || (path ? "image://exeicon/" + encodeURIComponent(path) : "")
+    readonly property string source: {
+        if (artwork || !path) return artwork
+        // 更新前启动的托盘进程可能用旧的图片服务重建窗口。
+        if (typeof exeIcons === "undefined") return "image://exeicon/" + encodeURIComponent(path)
+        return exeIcons.lookup(path).url || exeIcons.placeholder
+    }
 
     Rectangle {
         id: face

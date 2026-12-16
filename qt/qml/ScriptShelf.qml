@@ -46,6 +46,7 @@ Item {
         if (!data) return
         for (const group of Object.keys(body.data))
             data[group] = Object.assign({}, data[group], body.data[group])
+        if (body.data.Info?.Name === undefined && (body.userId || body.data.Script?.ScriptPath === undefined)) return
         const next = Object.assign({}, record)
         if (body.userId) {
             next.accounts = accounts.index.map(u => accounts.data[u.uid]?.Info?.Name || "账号")

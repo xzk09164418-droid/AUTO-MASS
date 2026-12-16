@@ -8,8 +8,15 @@ from pathlib import Path
 import httpx
 import psutil
 
-from app.core.hotkey_capture import acknowledge_capture, current_capture, report_relay
+from app.core.hotkey_capture import (
+    RELAY_ACK,
+    RELAY_STATUS,
+    acknowledge_capture,
+    current_capture,
+    report_relay,
+)
 from app.core.hotkey_manager import _HotkeyManager
+from app.utils.io import finish_write
 from app.utils.logger import get_logger
 
 logger = get_logger("主桌面热键")
@@ -54,17 +61,24 @@ async def run_hotkey_relay(port: int, parent: psutil.Process | None = None) -> N
     ) as client:
         relay = DesktopHotkeyRelay(client)
         last_error = None
+        reported = None
+        acknowledged = None
         try:
             while parent is None or parent.is_running():
                 try:
                     capture = current_capture()
                     if capture:
                         await relay.stop()
-                        acknowledge_capture(capture["token"])
+                        if acknowledged != capture["token"] or not RELAY_ACK.is_file():
+                            await finish_write(acknowledge_capture, capture["token"])
+                            acknowledged = capture["token"]
+                        reported = None
                         await asyncio.sleep(0.1)
                         continue
                     config = json.loads(config_path.read_text(encoding="utf-8"))
-                    hotkey = config.get("Hotkey", {})
+                    hotkey = config.get("Hotkey", {}) if isinstance(config, dict) else None
+                    if not isinstance(hotkey, dict):
+                        raise ValueError("热键配置格式错误")
                     bindings = (
                         bool(hotkey.get("Enabled", True)),
                         str(hotkey.get("ToggleStartStop") or "Ctrl+Alt+S"),
@@ -81,7 +95,13 @@ async def run_hotkey_relay(port: int, parent: psutil.Process | None = None) -> N
                     if str(error) != last_error:
                         logger.warning(f"主桌面热键未就绪: {error}")
                         last_error = str(error)
-                report_relay(relay.bindings, last_error)
+                status = (relay.bindings, last_error)
+                if status != reported or not RELAY_STATUS.is_file():
+                    try:
+                        await finish_write(report_relay, *status)
+                        reported = status
+                    except OSError as error:
+                        logger.warning(f"无法写入主桌面热键确认，稍后重试: {error}")
                 await asyncio.sleep(2)
         finally:
             await relay.stop()

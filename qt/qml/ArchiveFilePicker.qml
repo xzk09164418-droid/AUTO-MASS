@@ -49,7 +49,7 @@ RhineDialog {
             Layout.fillWidth: true
             spacing: 14
             RhineButton { text: "↑ 上一级"; small: true; enabled: !!picker.current.parent && picker.current.parent !== picker.current.path; onClicked: picker.navigateTo(fileLocations.locate(picker.current.parent, "")) }
-            RhineField { id: pathBox; Layout.fillWidth: true; mono: true; onAccepted: picker.submit() }
+            RhineField { id: pathBox; objectName: "pickerPath"; pathInput: true; Layout.fillWidth: true; mono: true; onAccepted: picker.submit() }
         }
         // 盘符：分段按钮，当前盘为墨色底
         Row {

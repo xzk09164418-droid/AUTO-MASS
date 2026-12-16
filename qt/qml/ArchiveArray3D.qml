@@ -155,19 +155,31 @@ Item {
         reveal = 1
         step(0)
     }
-    function flyIn() { reveal = 0; targetReveal = 1; springs.lift.v = 0; springs.lift.vel = 0; running = true }
+    function flyIn(resuming) {
+        exitAnim.stop()
+        if (!resuming) {
+            reveal = 0
+            springs.lift.v = 0; springs.lift.vel = 0
+        }
+        if (exitP > 0) fadeBack.restart()
+        targetReveal = 1
+        running = true
+    }
     // 返回索引：画面原样模糊并淡出（索引在下面同时淡入），结束后再静默归位，不播放滑出 / 收回读取
     property real exitP: 0
     function blurOut() {
         if (exitAnim.running) return
+        fadeBack.stop()
+        exitFade.from = exitP
         exitAnim.restart()
     }
+    NumberAnimation { id: fadeBack; target: root; property: "exitP"; to: 0; duration: 240; easing.type: Easing.OutCubic }
     layer.enabled: exitP > 0
     layer.effect: MultiEffect { blurEnabled: true; blur: root.exitP; blurMax: 48; autoPaddingEnabled: false }
     opacity: 1 - exitP
     SequentialAnimation {
         id: exitAnim
-        NumberAnimation { target: root; property: "exitP"; from: 0; to: 1; duration: Theme.richMotion ? 380 : 1; easing.type: Easing.OutCubic }
+        NumberAnimation { id: exitFade; target: root; property: "exitP"; to: 1; duration: Theme.richMotion ? 380 : 1; easing.type: Easing.OutCubic }
         ScriptAction { script: {
             root.detailOpen = false
             root.targetReveal = 0; root.reveal = 0
@@ -722,8 +734,11 @@ Item {
         Image {
             x: 133; y: 185; width: 270; height: 270
             asynchronous: true
-            source: art.icon.startsWith("file:") ? art.icon
-                  : art.icon ? "image://exeicon/cassette/" + encodeURIComponent(art.icon) : ""
+            source: {
+                if (!art.icon || art.icon.startsWith("file:")) return art.icon
+                if (typeof exeIcons === "undefined") return "image://exeicon/cassette/" + encodeURIComponent(art.icon)
+                return exeIcons.lookup(art.icon).url
+            }
             fillMode: Image.PreserveAspectFit
             smooth: true; mipmap: true
         }

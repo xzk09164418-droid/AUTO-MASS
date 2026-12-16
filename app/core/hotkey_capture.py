@@ -7,6 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
+from app.utils.io import atomic_write, finish_write
+
 CAPTURE_FILE = Path("data/hotkey-capture.json")
 RELAY_ACK = Path("data/hotkey-capture-relay.json")
 RELAY_STATUS = Path("data/hotkey-relay-status.json")
@@ -15,29 +17,34 @@ operation_lock = asyncio.Lock()
 
 
 def report_relay(bindings: tuple, error: str | None) -> None:
-    RELAY_STATUS.parent.mkdir(parents=True, exist_ok=True)
-    temporary = RELAY_STATUS.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps({"bindings": bindings, "error": error, "at": time.time()}),
-        encoding="utf-8",
-    )
-    temporary.replace(RELAY_STATUS)
+    status = {"bindings": bindings, "error": error, "at": time.time()}
+    atomic_write(RELAY_STATUS, json.dumps(status).encode(), durable=False)
 
 
 async def wait_for_relay(bindings: tuple, since: float) -> None:
     if os.environ.get("AUTO_MAS_EXECUTION_SESSION_ID") is None:
         return
+    requested = False
     for _ in range(60):
         try:
             status = json.loads(RELAY_STATUS.read_text(encoding="utf-8"))
-            if status.get("at", 0) >= since and status.get("bindings") == list(
-                bindings
+            if (
+                isinstance(status, dict)
+                and status.get("at", 0) >= since
+                and status.get("bindings") == list(bindings)
             ):
                 if status.get("error"):
                     raise RuntimeError(f"主桌面热键注册失败：{status['error']}")
                 return
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             pass
+        if not requested:
+            # 即使保存同一组键或回滚，也要由当前仍存活的主桌面重新确认。
+            try:
+                RELAY_STATUS.unlink(missing_ok=True)
+                requested = True
+            except OSError:
+                pass
         await asyncio.sleep(0.1)
     raise RuntimeError("主桌面未确认热键生效，请检查主桌面启动器是否运行")
 
@@ -45,14 +52,20 @@ async def wait_for_relay(bindings: tuple, since: float) -> None:
 def current_capture() -> dict:
     try:
         value = json.loads(CAPTURE_FILE.read_text(encoding="utf-8"))
-        return value if value["expires"] > time.time() else {}
+        if (
+            isinstance(value, dict)
+            and isinstance(value.get("token"), str)
+            and value["token"]
+            and value["expires"] > time.time()
+        ):
+            return value
     except (OSError, ValueError, KeyError, TypeError):
-        return {}
+        pass
+    return {}
 
 
 def acknowledge_capture(token: str) -> None:
-    RELAY_ACK.parent.mkdir(parents=True, exist_ok=True)
-    RELAY_ACK.write_text(json.dumps({"token": token}), encoding="utf-8")
+    atomic_write(RELAY_ACK, json.dumps({"token": token}).encode(), durable=False)
 
 
 async def begin_capture(manager) -> str:
@@ -62,17 +75,17 @@ async def begin_capture(manager) -> str:
         if current_capture():
             raise RuntimeError("另一个窗口正在录制热键，请结束后再试")
         token = uuid.uuid4().hex
-        CAPTURE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CAPTURE_FILE.write_text(
-            json.dumps({"token": token, "expires": time.time() + 35}), encoding="utf-8"
-        )
         try:
+            lease = {"token": token, "expires": time.time() + 35}
+            await finish_write(
+                atomic_write, CAPTURE_FILE, json.dumps(lease).encode(), durable=False
+            )
             await manager.reload()
             if os.environ.get("AUTO_MAS_EXECUTION_SESSION_ID") is not None:
                 for _ in range(50):
                     try:
                         ack = json.loads(RELAY_ACK.read_text(encoding="utf-8"))
-                        if ack.get("token") == token:
+                        if isinstance(ack, dict) and ack.get("token") == token:
                             break
                     except (OSError, ValueError):
                         pass

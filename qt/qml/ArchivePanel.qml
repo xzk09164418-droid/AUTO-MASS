@@ -13,6 +13,12 @@ Item {
     id: panel
 
     property var host
+    property string editScope: ""
+    onEditScopeChanged: if (host) host.formSaves.leave()
+    function edit(spec,value,finished,valid) {
+        host.formSaves.edit(item,spec,value,finished,valid)
+    }
+    readonly property var saveRecord: configDialog.visible && configDialog.document ? configDialog.document : item
     property var emulatorManager: null
     readonly property bool scripts: !!dept && dept.key === "scripts"
     readonly property bool scrollForm: scripts || !!item?.workspace || !!item?.scrollBody
@@ -75,8 +81,8 @@ Item {
         if (local.y < -10 || local.y > tabStrip.height + 10) return null
         for (let i = 0; i < tabRep.count; i++) {
             const t = tabRep.itemAt(i)
-            if (!t || !t.modelData.sortId) continue
-            if (local.x >= t.x && local.x <= t.x + t.width) return { id: t.modelData.sortId, side: local.x < t.x + t.width / 2 ? -1 : 1 }
+            if (!t?.entry?.sortId) continue
+            if (local.x >= t.x && local.x <= t.x + t.width) return { id: t.entry.sortId, side: local.x < t.x + t.width / 2 ? -1 : 1 }
         }
         return null
     }
@@ -108,7 +114,12 @@ Item {
     readonly property var pages: item ? SD.pages(item) : []
     readonly property var page: pages.length ? pages[Math.min(tab, pages.length - 1)] : null
 
-    // 当前显示的页（切换时先淡出旧页再换内容）
+    // 在 Qt 事件循环中合并同一次导航产生的条目与页签变化。
+    readonly property var actionLabels: {
+        const labels = shown?.actions || []
+        const save = labels.findIndex(a => ["保存","保存并重新加载","保存端口","保存邮箱"].includes(a))
+        return save < 0 ? labels : labels.slice(0,save+1).concat(["回退"],labels.slice(save+1))
+    }
     property var shown: null
     property string excl: ""                 // 队列：定时启动与循环队列互斥
     onExclChanged: if (item && item.exclusive !== undefined && item.exclusive !== excl) item.exclusive = excl
@@ -149,8 +160,14 @@ Item {
     property bool loading: false
     readonly property real holdAt: 0.45
     function startDec() {
+        const wasAnimating = decIn.running || decOut.running
         decIn.stop(); decOut.stop()
         if (!Theme.richMotion) { dec = 1; return }
+        if (wasAnimating) {
+            if (dec < holdAt) decIn.start()
+            else decOut.start()
+            return
+        }
         dec = 0
         decIn.restart()
     }
@@ -158,20 +175,29 @@ Item {
     onLoadingChanged: finishDec()
     NumberAnimation { id: decIn; target: panel; property: "dec"; to: panel.holdAt; duration: 160; easing.type: Easing.Linear; onFinished: panel.finishDec() }
     NumberAnimation { id: decOut; target: panel; property: "dec"; to: 1; duration: 300; easing.type: Easing.Linear }
-    NumberAnimation { id: tabFadeAnim; target: panel; property: "tabFade"; from: 0; to: 1; duration: 150 }
+    function fadeTab() {
+        const start = tabFadeAnim.running ? tabFade : 0.45
+        tabFadeAnim.stop()
+        if (!Theme.richMotion) { tabFade = 1; return }
+        tabFadeAnim.from = start
+        tabFadeAnim.start()
+    }
+    NumberAnimation { id: tabFadeAnim; target: panel; property: "tabFade"; to: 1; duration: 150 }
 
-    // 换条目：淡出后重新解密；换页签：只换正文与操作并 150ms 淡入
+    // 最新正文和操作先换入，解密和淡入只负责呈现。
     function refresh() {
         if (!page) {
-            swapOut.stop()
             blockCount = 0; shown = null; lastItem = null
             return
         }
-        if (shown === null) { lastItem = item; apply(); startDec(); return }
-        if (item !== lastItem && item?.runtimeKey && item.runtimeKey === lastItem?.runtimeKey) {
-            // 切卡淡出期间仍显示上一张卡，交给正在运行的动画一次性换入最新内容。
+        // 连续导航的延迟刷新、名称或图标确认，都可能再次指向已显示的正文。
+        if (shown?.blocks === page.blocks && (item === lastItem || (item?.uid && item.uid === lastItem?.uid))) {
+            shown = page
             lastItem = item
-            if (swapOut.running) return
+            return
+        }
+        if (item !== lastItem && item?.runtimeKey && item.runtimeKey === lastItem?.runtimeKey) {
+            lastItem = item
             const priorY = logViewport?.contentY || 0
             const follow = logViewport?.follow !== false
             const key = item.runtimeKey
@@ -186,9 +212,11 @@ Item {
             })
             return
         }
-        if (item !== lastItem) { lastItem = item; swapOut.restart(); return }
+        const changedItem = item !== lastItem
+        lastItem = item
         apply()
-        if (Theme.richMotion) tabFadeAnim.restart()
+        if (changedItem) startDec()
+        else fadeTab()
     }
     function apply() {
         if (!page) { shown = null; blockCount = 0; return }
@@ -199,38 +227,29 @@ Item {
         blockCount = 0
         shown = page
         blockCount = page.blocks.length
-        content.opacity = 1
-        content.y = 0
     }
-    onPageChanged: refresh()
+    onPageChanged: Qt.callLater(refresh)
     // 数据块内容在原对象上改动后（如队列项表格换窗口），整页重建
     // 当前页里可滚动的表格（没有则为 null）；鼠标是否在档案卡上
     property Item scrollTable: null
     readonly property bool hovered: cardHover.hovered
     HoverHandler { id: cardHover }
-    function rebuild() { if (page) { apply(); if (Theme.richMotion) tabFadeAnim.restart() } }
-
-    SequentialAnimation {
-        id: swapOut
-        ParallelAnimation {
-            NumberAnimation { target: content; property: "opacity"; to: 0; duration: 140 }
-            NumberAnimation { target: content; property: "y"; to: -10; duration: 140; easing.type: Easing.InCubic }
-        }
-        ScriptAction { script: { panel.apply(); panel.startDec() } }
-    }
+    function rebuild() { if (page) { apply(); fadeTab() } }
 
     function act(name) {
+        if (name === "回退") { host.formSaves.undo(); return }
+        if (name === "保存" || name === "保存端口") { host.save(); return }
         if (item?.workspace) { host.runOp(item.ops[name]); return }
         if (["绑定 QQ","获取凭据"].includes(name) && unsaved) {
-            const record=item
-            host.save(()=>{ if(item===record) host.liveAction(name) })
+            const version = host.formSaves.generation
+            host.save(()=>{ if(host.formSaves.generation === version) host.liveAction(name) })
             return
         }
         if (item.live && (name === "全局 Webhook" || (scripts && name === "Webhook"))) {
             const op={workspace:name,userId:page.userId,lock:scripts}
             if (scripts && unsaved) {
-                const id=item.uid
-                host.save(()=>{if (item?.uid===id) host.runOp(op)})
+                const version = host.formSaves.generation
+                host.save(()=>{if (host.formSaves.generation === version) host.runOp(op)})
             } else host.runOp(op)
             return
         }
@@ -242,14 +261,14 @@ Item {
             if (!spec) return
             const folder = Live.fieldValue(item, "Script.ConfigPathMode") === "Folder"
             filePicker.browse(spec.v, Live.fieldValue(item, "Info.RootPath") || "", folder, path => {
-                spec.v = path; spec.dirty = true; edits++; rebuild()
+                edit(spec,path,true); rebuild()
             })
             return
         }
         if (scripts && ["编辑并写回原文件","打开源程序设置","Webhook"].includes(name)) {
             if (item.live && unsaved) {
-                const record=item, selectedPage=page
-                host.save(() => { if (item?.uid===record.uid && page===selectedPage) editSpecial(name) })
+                const version = host.formSaves.generation
+                host.save(() => { if (host.formSaves.generation === version) editSpecial(name) })
             }
             else editSpecial(name)
             return
@@ -373,11 +392,16 @@ Item {
                     if (panel.excl === other) panel.toast(spec.x === "time" ? "已关闭循环队列：定时与循环互斥" : "已关闭定时启动：定时与循环互斥")
                     panel.excl = spec.x
                 }
-                if (panel.item) Live.eachSpec(panel.item, function (sp) {
-                    if (sp.x) { const v = panel.excl === sp.x; if (sp.v !== v) { sp.v = v; sp.dirty = true } }
+                const changed = []
+                Live.eachSpec(panel.item, sp => {
+                    if (sp.x && sp.v !== (panel.excl === sp.x)) {
+                        sp.v = panel.excl === sp.x; sp.dirty = true; changed.push(sp)
+                    }
                 })
+                panel.host.formSaves.flush()
+                panel.host.formSaves.submit(panel.item,changed,panel.host.formSaves.generation)
                 panel.edits++
-            } else { spec.v = !spec.v; spec.dirty = true; panel.edits++ }
+            } else panel.edit(spec,!spec.v,true)
         }
         Keys.onSpacePressed: flip()
         Keys.onReturnPressed: flip()
@@ -401,23 +425,23 @@ Item {
         Text { x: 42; anchors.verticalCenter: track.verticalCenter; text: tg.on ? "开" : "关"; color: Theme.ink; font.family: Theme.font; font.pixelSize: 14 }
         MouseArea { id: tgMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: tg.flip() }
     }
-    component Field: C.TextField {
-        id: fld
-        property bool mono: false
-        font.family: mono ? "Consolas" : Theme.font
-        font.pixelSize: mono ? 14 : 15
-        color: Theme.ink
-        selectionColor: Theme.accent
-        selectedTextColor: "#ffffff"
-        leftPadding: 2
-        rightPadding: 2
-        topPadding: 4
-        bottomPadding: 4
-        implicitHeight: 30
-        background: Rectangle {
-            color: "transparent"
-            Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1.5; color: fld.activeFocus ? Theme.accent : fld.hovered ? Theme.ink : Theme.hair }
+    component Field: RhineField {
+        required property var fieldSpec
+        pathInput: fieldSpec.c === "path"
+        objectName: "field:" + (fieldSpec?.key || fieldSpec?.k || "")
+        onTextEdited: {
+            const number = fieldSpec.c === "num"
+            const valid = acceptableInput && (!number || text.trim() !== "")
+                && (fieldSpec.c !== "time" || /^([01]\d|2[0-3]):[0-5]\d$/.test(text))
+            const input = fieldSpec.c === "path" ? pathText(text) : text
+            panel.edit(fieldSpec,number && valid ? Number(text) : input,false,valid)
         }
+        onEditingFinished: {
+            if (fieldSpec.c === "path" && text !== pathText(text))
+                text = pathText(text)
+            panel.host.formSaves.flush(fieldSpec)
+        }
+        implicitHeight: 30
     }
     component Seg: Row {
         id: sg
@@ -426,21 +450,23 @@ Item {
         spacing: -1.5
         readonly property var motions: ["reduced", "standard", "enhanced"]
         readonly property var themes: ["system", "light", "dark"]
-        property int cur: spec.k === "motion" ? Math.max(0, motions.indexOf(Theme.motion))
-            : spec.k === "theme" ? Math.max(0, themes.indexOf(Theme.mode)) : spec.v
-        // 动态效果挡位：直接改 Theme.motion；增强挡位需要另行安装的 3D 组件
-        onCurChanged: if (spec.k === "theme") { Theme.mode = themes[cur] }
-        else if (spec.k !== "motion") { if (spec.v !== cur) { spec.v = cur; spec.dirty = true; panel.edits++ } }
-        else if (motions[cur] !== Theme.motion) {
-            if (cur === 2 && !Theme.enhancedAvailable) {
-                // 组件缺失：先回到当前挡位，二次确认后再下载
-                cur = Math.max(0, motions.indexOf(Theme.motion))
+        readonly property int cur: { panel.edits; return spec.k === "motion" ? motions.indexOf(Theme.motion)
+            : spec.k === "theme" ? themes.indexOf(Theme.mode) : spec.v }
+        function choose(index) {
+            if (index === cur) return
+            if (spec.k === "motion" && index === 2 && !Theme.enhancedAvailable) {
                 panel.requestEnhanced()
                 return
             }
-            Theme.requestMotion(motions[cur])
-            panel.toast("动态效果：" + spec.opts[cur])
-            panel.motionChosen(motions[cur])
+            if (spec.k === "theme" || spec.k === "motion") {
+                if (!spec.lastWrite) { spec.v = cur; spec.saved = cur }
+                if (!spec.key) {
+                    if (spec.k === "theme") Theme.mode = themes[index]
+                    else { Theme.requestMotion(motions[index]); panel.motionChosen(motions[index]) }
+                    return
+                }
+            }
+            panel.edit(spec,index,true)
         }
         Repeater {
             model: sg.spec.opts
@@ -458,7 +484,7 @@ Item {
                 Accessible.role: Accessible.RadioButton
                 Accessible.name: modelData
                 Accessible.checked: on
-                Keys.onSpacePressed: sg.cur = index
+                Keys.onSpacePressed: sg.choose(index)
                 z: on ? 1 : 0
                 Rectangle { anchors.fill: parent; anchors.margins: -3; color: "transparent"; border.width: 2; border.color: Theme.accent; visible: sb.activeFocus }
                 Text {
@@ -470,7 +496,7 @@ Item {
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                 }
-                MouseArea { id: sbMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sg.cur = sb.index }
+                MouseArea { id: sbMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sg.choose(sb.index) }
             }
         }
     }
@@ -484,7 +510,7 @@ Item {
                 id: chip
                 required property string modelData
                 required property int index
-                property bool on: ch.spec.v[index] === "1"
+                readonly property bool on: { panel.edits; return ch.spec.v[index] === "1" }
                 width: 30
                 height: 28
                 color: on ? Theme.ink : "transparent"
@@ -492,11 +518,9 @@ Item {
                 border.color: on ? Theme.ink : chipMouse.containsMouse ? Theme.accent : Theme.hair
                 Text { anchors.centerIn: parent; text: chip.modelData; color: chip.on ? Theme.paper : Theme.muted; font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold }
                 MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: {
-                    chip.on = !chip.on
                     const m = ch.spec.v.split("")
-                    m[chip.index] = chip.on ? "1" : "0"
-                    ch.spec.v = m.join("")
-                    ch.spec.dirty = true; panel.edits++
+                    m[chip.index] = chip.on ? "0" : "1"
+                    panel.edit(ch.spec,m.join(""),true)
                 } }
             }
         }
@@ -569,30 +593,39 @@ Item {
                     scale: 0.8
                     labelScale: 1.25
                     transformOrigin: Item.TopLeft
-                    onClicked: entryEditor.edit(ctl.spec, () => panel.edits++)
+                    onClicked: entryEditor.edit(ctl.spec, value => panel.edit(ctl.spec,value,true),
+                                                Live.fieldValue(panel.item,"Script.TaskKillMode"))
                 }
             }
         }
-        Component { id: cInp; Field { echoMode: ctl.spec.secret ? TextInput.Password : TextInput.Normal; text: ctl.spec.v; mono: ctl.spec.mono; onTextEdited: { ctl.spec.v = text; ctl.spec.dirty = true; panel.edits++ } } }
+        Component {
+            id: cInp
+            Field {
+                fieldSpec: ctl.spec
+                echoMode: ctl.spec.secret ? TextInput.Password : TextInput.Normal
+                text: { if (ctl.spec.complete) panel.edits; return ctl.spec.v }
+                mono: ctl.spec.mono
+            }
+        }
         Component {
             id: cNum
             Row {
                 spacing: 8
-                Field { width: 76; text: String(ctl.spec.v); horizontalAlignment: Text.AlignRight; onTextEdited: { ctl.spec.v = Number(text); ctl.spec.dirty = true; panel.edits++ } validator: IntValidator { bottom: ctl.spec.min ?? 0; top: ctl.spec.max ?? 99999 } }
+                Field { fieldSpec: ctl.spec; width: 76; text: String(ctl.spec.v); horizontalAlignment: Text.AlignRight; validator: IntValidator { bottom: ctl.spec.min ?? 0; top: ctl.spec.max ?? 99999 } }
                 Text { visible: ctl.spec.unit !== ""; anchors.verticalCenter: parent.verticalCenter; text: ctl.spec.unit; color: Theme.muted; font.family: Theme.font; font.pixelSize: 13 }
             }
         }
-        Component { id: cTime; Field { width: ctl.spec.c === "date" ? 150 : 90; text: ctl.spec.v; mono: true; inputMask: ctl.spec.c === "date" ? "9999-99-99" : "99:99"; onTextEdited: { ctl.spec.v = text; ctl.spec.dirty = true; panel.edits++ } } }
+        Component { id: cTime; Field { fieldSpec: ctl.spec; width: ctl.spec.c === "date" ? 150 : 90; text: ctl.spec.v; mono: true; inputMask: ctl.spec.c === "date" ? "9999-99-99" : "99:99" } }
         Component {
             id: cPath
             RowLayout {
                 spacing: 10
-                Field { id: pathValue; Layout.fillWidth: true; text: ctl.spec.v; mono: true; onTextEdited: { ctl.spec.v = text; ctl.spec.dirty = true; panel.edits++ } }
+                Field { id: pathValue; fieldSpec: ctl.spec; Layout.fillWidth: true; text: ctl.spec.v; mono: true }
                 Btn { visible: !ctl.spec.noBrowse; text: ctl.spec.browse || "浏览"; small: true; onClicked: {
                     const key = ctl.spec.key || ""
                     const base = panel.scripts ? Live.fieldValue(panel.item,"Info.RootPath") || "" : ""
                     const folder = ctl.spec.folder || key === "Info.RootPath" || (key === "Script.ConfigPath" && Live.fieldValue(panel.item,"Script.ConfigPathMode") === "Folder")
-                    filePicker.browse(pathValue.text,base,folder,path => { pathValue.text=path; ctl.spec.v=path; ctl.spec.dirty=true; panel.edits++ })
+                    filePicker.browse(pathValue.text,base,folder,path => { pathValue.text=path; panel.edit(ctl.spec,path,true) })
                 } }
             }
         }
@@ -602,12 +635,9 @@ Item {
             CardPowerSelect {
                 card: panel
                 options: ctl.spec.opts
-                selectedIndex: ctl.spec.v
+                selectedIndex: { panel.edits; return ctl.spec.v }
                 onPicked: index => {
-                    selectedIndex = index
-                    ctl.spec.v = index
-                    ctl.spec.dirty = true
-                    panel.edits++
+                    panel.edit(ctl.spec,index,true)
                 }
             }
         }
@@ -617,13 +647,12 @@ Item {
             CardPowerSelect {
                 card: panel
                 options: ctl.spec.opts
-                selectedIndex: ctl.spec.v
+                selectedIndex: { panel.edits; return ctl.spec.v }
                 minWidth: 110
                 onPicked: index => {
-                    selectedIndex = index
                     // onPick：选择即执行（如切换热键控制的队列），不进入保存
-                    if (ctl.spec.onPick) { ctl.spec.v = index; panel.liveOp(ctl.spec.onPick(index)); return }
-                    if (ctl.spec.v !== index) { ctl.spec.v = index; ctl.spec.dirty = true; panel.edits++ }
+                    if (ctl.spec.onPick) { ctl.spec.v = index; panel.edits++; panel.liveOp(ctl.spec.onPick(index)); return }
+                    panel.edit(ctl.spec,index,true)
                 }
             }
         }
@@ -689,7 +718,7 @@ Item {
                     panel.edits
                     if (typeof when === "function") return when(panel.env)
                     if (!panel.emulatorManager) return true
-                    return when.includes(Live.fieldValue(panel.item,"Info.Type"))
+                    return !!panel.item && when.includes(Live.fieldValue(panel.item,"Info.Type"))
                 }
                 height: 42
                 Text {
@@ -843,7 +872,7 @@ Item {
         }
         }
         }
-        PageScale { id: pager; width: tb.width / 3; pages: tb.pages }
+        PageScale { id: pager; width: tb.width / 3; pages: tb.pages; onTurned: { tb.b.page = pageIndex; panel.host.formSaves.leave() } }
     }
     component StatsBlock: Row {
         id: sb
@@ -986,7 +1015,8 @@ Item {
             Text {
                 id: metaApi
                 anchors.right: parent.right
-                text: panel.unsaved > 0 ? "● 未保存 " + panel.unsaved + " 处" : ""
+                text: panel.host?.formSaves.error ? "保存失败" : panel.saving ? "保存中…" :
+                    panel.unsaved > 0 ? "未保存 " + panel.unsaved + " 处" : panel.host?.formSaves.backup ? "已保存" : ""
                 color: Theme.accent
                 font.family: Theme.font
                 font.pixelSize: 12
@@ -1023,37 +1053,49 @@ Item {
                     spacing: 2
                     Repeater {
                         id: tabRep
-                        model: panel.pages.length > 1 ? panel.pages : []
-                        Rectangle {
+                        model: panel.pages.length > 1 ? panel.pages.length : 0
+                        C.Control {
                             id: tabBtn
-                            required property var modelData
+                            objectName: "pageTab:" + index
+                            readonly property var entry: panel.pages[index]
                             required property int index
                             readonly property bool on: panel.tab === index
                             width: tabRow.implicitWidth + 28
                             height: 38
-                            color: "transparent"
                             activeFocusOnTab: true
                             Accessible.role: Accessible.PageTab
-                            Accessible.name: modelData.name
+                            Accessible.name: entry?.name || ""
                             Keys.onSpacePressed: panel.tab = index
                             Keys.onReturnPressed: panel.tab = index
-                            Rectangle { anchors.fill: parent; anchors.margins: 2; color: "transparent"; border.width: 2; border.color: Theme.accent; visible: tabBtn.activeFocus }
+                            function focusFromMouse() {
+                                forceActiveFocus(Qt.MouseFocusReason)
+                                // 重点击已聚焦的页签时，Qt 不会再发送焦点事件。
+                                if (panel.scripts) focusReason = Qt.MouseFocusReason
+                            }
+                            Rectangle { anchors.fill: parent; anchors.margins: 2; color: "transparent"; border.width: 2; border.color: Theme.accent; visible: panel.scripts ? tabBtn.visualFocus : tabBtn.activeFocus }
                             Row {
                                 id: tabRow
                                 anchors.centerIn: parent
                                 spacing: 7
                                 Text { anchors.baseline: tabName.baseline; text: String(tabBtn.index + 1).padStart(2, "0"); color: tabBtn.on ? Theme.accent : Theme.hair; font.family: Theme.font; font.pixelSize: 10; font.weight: Font.Bold; Behavior on color { ColorAnimation { duration: 180 } } }
-                                Text { id: tabName; text: tabBtn.modelData.name; color: tabBtn.on || tabMouse.containsMouse ? Theme.ink : Theme.muted; font.family: Theme.font; font.pixelSize: 15; font.weight: Font.DemiBold; font.letterSpacing: 1.2; Behavior on color { ColorAnimation { duration: 180 } } }
+                                Text { id: tabName; text: tabBtn.entry?.name || ""; color: tabBtn.on || tabMouse.containsMouse ? Theme.ink : Theme.muted; font.family: Theme.font; font.pixelSize: 15; font.weight: Font.DemiBold; font.letterSpacing: 1.2; Behavior on color { ColorAnimation { duration: 180 } } }
                             }
-                            MouseArea { id: tabMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: panel.tab = tabBtn.index }
+                            MouseArea {
+                                id: tabMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onPressed: { tabGlide.stop(); tabBtn.focusFromMouse() }
+                                onClicked: panel.tab = tabBtn.index
+                            }
                             // 账号页签可拖动排序：拖进暂存区，再拖回某个账号页签的左半 / 右半
                             ScriptDragArea {
                                 anchors.fill: parent
-                                visible: !!tabBtn.modelData.sortId && !!panel.sortDock
+                                visible: !!tabBtn.entry?.sortId && !!panel.sortDock
                                 enabled: visible && !(panel.runLocked && panel.item && panel.item.lockAll)
                                 shelf: panel.sortDock
-                                record: tabBtn.modelData.sortId ? { sortId: tabBtn.modelData.sortId, sortGroup: tabBtn.modelData.sortGroup, name: tabBtn.modelData.sortLabel || tabBtn.modelData.name, code: String(tabBtn.index + 1).padStart(2, "0") } : null
-                                onTapped: panel.tab = tabBtn.index
+                                record: tabBtn.entry?.sortId ? { sortId: tabBtn.entry?.sortId, sortGroup: tabBtn.entry?.sortGroup, name: tabBtn.entry?.sortLabel || tabBtn.entry?.name || "", code: String(tabBtn.index + 1).padStart(2, "0") } : null
+                                onTapped: {
+                                    if (panel.scripts) tabBtn.focusFromMouse()
+                                    panel.tab = tabBtn.index
+                                }
                             }
                         }
                     }
@@ -1076,6 +1118,7 @@ Item {
         // 数据块：逐块错开显现
         Flickable {
             id: formScroll
+            enabled: panel.shown === panel.page
             y: tabBar.y + tabBar.height + 16; width: parent.width
             height: Math.max(1,panel.height-y-64)
             clip: panel.scrollForm; interactive: panel.scrollForm
@@ -1123,7 +1166,8 @@ Item {
                             Component { id: multilineC; C.TextArea {
                                 text:blk.modelData.v; readOnly:!!blk.modelData.readOnly; selectByMouse:true
                                 wrapMode:TextEdit.WrapAnywhere; color:Theme.ink; font.family:"Consolas"; font.pixelSize:14
-                                onTextChanged: if (!readOnly) blk.modelData.v=text
+                                onTextChanged: if (!readOnly && activeFocus && text !== blk.modelData.v) panel.edit(blk.modelData,text,false)
+                                onActiveFocusChanged: if (!activeFocus && !readOnly) panel.host.formSaves.flush(blk.modelData)
                                 background:Rectangle { color:Theme.paper; border.color:Theme.hair }
                             } }
                             Component { id: calendarC; GameActivityPanel { block:blk.modelData } }
@@ -1162,6 +1206,7 @@ Item {
         }
         // 操作
         Item {
+            enabled: panel.shown === panel.page
             opacity: panel.tabFade
             anchors.bottom: parent.bottom
             width: parent.width
@@ -1181,18 +1226,18 @@ Item {
                 anchors.bottom: parent.bottom
                 spacing: 10
                 Repeater {
-                    model: panel.shown ? panel.shown.actions : []
+                    model: panel.actionLabels.length
                     Btn {
-                        required property string modelData
+                        readonly property string action: panel.actionLabels[index] || ""
                         required property int index
-                        text: modelData
-                        primary: panel.emulatorManager ? modelData === "保存" : index === 0
-                        danger: /删除|停止|注销|卸下/.test(modelData)
-                        enabled: { panel.edits; return !!panel.item && (!panel.emulatorManager || panel.emulatorManager.canAct(modelData,panel.item)) && !(panel.saving && modelData === "保存") && !(modelData === "开始执行" && panel.item.en === "QUICK START" && (!panel.selectedTasks.length || panel.homeRuns.submitting))
-                            && !(modelData === "继续执行" && !panel.homeRuns.pausedSelection(panel.selectedTasks).length)
-                            && !(modelData === "保存" && panel.runLocked && panel.item.lockAll) && !Live.opOff(panel.mergedOps[modelData], panel.runLocked, panel.env) }
+                        text: action
+                        primary: panel.emulatorManager ? action === "保存" : index === 0
+                        danger: /删除|停止|注销|卸下/.test(action)
+                        enabled: { panel.edits; if (action === "回退") return panel.host.formSaves.canUndo; return !!panel.item && (!panel.emulatorManager || panel.emulatorManager.canAct(action,panel.item)) && !(panel.saving && action === "保存") && !(action === "开始执行" && panel.item.en === "QUICK START" && (!panel.selectedTasks.length || panel.homeRuns.submitting))
+                            && !(action === "继续执行" && !panel.homeRuns.pausedSelection(panel.selectedTasks).length)
+                            && !(action === "保存" && panel.runLocked && panel.item.lockAll) && !Live.opOff(panel.mergedOps[action], panel.runLocked, panel.env) }
                         opacity: enabled ? 1 : 0.35
-                        onClicked: panel.act(modelData)
+                        onClicked: panel.act(action)
                     }
                 }
             }

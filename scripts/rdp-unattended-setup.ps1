@@ -1,4 +1,4 @@
-﻿# 空密码方案只在已启用独立保护且确认 UU 可用后安装；不设置或更改账户密码。
+﻿# 空密码方案只在已启用独立保护后安装；不设置或更改账户密码。
 [CmdletBinding()]
 param([Parameter(Mandatory=$true)][string]$Root, [switch]$Apply)
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw '需要管理员权限' }
 if ($Root.Contains('"')) { throw '目录包含不支持的引号' }
 $guard = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts/rdp-recovery-guard.ps1') -Action Status -Root $Root
-if ($LASTEXITCODE -ne 0 -or -not ($guard | ConvertFrom-Json).ready) { throw 'UU 验证与回退看门狗未就绪' }
+if ($LASTEXITCODE -ne 0 -or -not ($guard | ConvertFrom-Json).ready) { throw '回退看门狗未就绪' }
 $account = $identity.Name.Split('\')
 if ($account.Count -ne 2 -or $account[0] -ne $env:COMPUTERNAME) { throw '此空密码方案仅适用于当前本地账户，不转换微软或域账户' }
 $logonPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -42,10 +42,10 @@ if (Test-Path -LiteralPath $launcher) {
 }
 $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+$settings = New-ScheduledTaskSettingsSet -Priority 4 -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
 Register-ScheduledTask -TaskName 'AUTO-MAS_AutoStart' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 New-ItemProperty -LiteralPath $logonPath -Name DefaultUserName -Value $account[1] -PropertyType String -Force | Out-Null
 New-ItemProperty -LiteralPath $logonPath -Name DefaultDomainName -Value $account[0] -PropertyType String -Force | Out-Null
 New-ItemProperty -LiteralPath $logonPath -Name DefaultPassword -Value '' -PropertyType String -Force | Out-Null
 New-ItemProperty -LiteralPath $logonPath -Name AutoAdminLogon -Value '1' -PropertyType String -Force | Out-Null
-Write-Output '空密码自动登录与 MAS 登录自启已配置；尚未经过重启验收。未修改账户密码、NLA 或 UU。'
+Write-Output '空密码自动登录与 MAS 登录自启已配置；尚未经过重启验收。未修改账户密码或 NLA。'

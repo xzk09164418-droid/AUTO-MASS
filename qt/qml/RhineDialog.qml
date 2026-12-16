@@ -24,7 +24,6 @@ C.Popup {
             NumberAnimation { target: frameShift; property: "y"; from: 14; to: 0; duration: Theme.richMotion ? 300 : 0; easing.type: Easing.OutCubic }
         }
     }
-    exit: Transition { NumberAnimation { property: "opacity"; to: 0; duration: Theme.richMotion ? 160 : 0 } }
 
     background: Item {
         transform: Translate { id: frameShift }

@@ -18,6 +18,11 @@ Item {
 
     property string shown: ""
     property real p: 1
+    property int direction: 1
+    property real oldStart: 0
+    property real oldAlpha: 1
+    property real newStart: 1
+    property real newAlpha: 0
 
     clip: true
     implicitHeight: cur.implicitHeight
@@ -35,7 +40,18 @@ Item {
             anim.stop(); old.text = ""; shown = text; p = 1
             return
         }
-        old.text = shown
+        const reversing = anim.running && text === old.text
+        const keepOld = anim.running && !reversing && old.opacity > cur.opacity
+        const previous = keepOld ? old.text : shown
+        const outY = keepOld ? old.y : cur.y
+        const outA = keepOld ? old.opacity : cur.opacity
+        const inY = reversing ? old.y : dir * height
+        const inA = reversing ? old.opacity : 0
+        anim.stop()
+        direction = dir
+        oldStart = outY / Math.max(1,height); oldAlpha = outA
+        newStart = inY / Math.max(1,height); newAlpha = inA
+        old.text = previous
         shown = text
         anim.restart()
     }
@@ -44,8 +60,8 @@ Item {
 
     Text {
         id: old
-        y: -rt.dir * rt.height * rt.p
-        opacity: 1 - rt.p
+        y: rt.height * (rt.oldStart * (1 - rt.p) - rt.direction * rt.p)
+        opacity: rt.oldAlpha * (1 - rt.p)
         visible: text !== "" && rt.p < 1
         color: rt.color
         font: cur.font
@@ -55,8 +71,8 @@ Item {
     }
     Text {
         id: cur
-        y: rt.dir * rt.height * (1 - rt.p)
-        opacity: rt.p
+        y: rt.newStart * rt.height * (1 - rt.p)
+        opacity: rt.newAlpha + (1 - rt.newAlpha) * rt.p
         text: rt.shown
         color: rt.color
         style: rt.style

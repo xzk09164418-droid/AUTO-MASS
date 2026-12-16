@@ -102,6 +102,7 @@ tests/**/__pycache__/
 /res/BackendAgent/*.exe
 
 # Private local verification, AI sessions, recovery snapshots and compiled helpers
+/项目失败诊断与修复计划.md
 /.verification/
 /.workbuddy-ai/
 /rdp-architecture-audit-*/

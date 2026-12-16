@@ -4,12 +4,18 @@ import asyncio
 import ntpath
 import os
 from collections.abc import Awaitable, Callable
+from pathlib import PureWindowsPath
 
 import psutil
 
+from app.models.general_paths import process_name_pattern
 from app.models.schema import GeneralTaskKillData
 from app.utils import ProcessInfo, ProcessManager, get_logger
-from app.utils.platform.common.process import _in_execution_session, match_process
+from app.utils.platform.common.process import (
+    NativeWindowsProcess,
+    _in_execution_session,
+    match_process,
+)
 from app.utils.platform.common.process_runner import ProcessRunner
 from app.utils.platform.windows.session import get_process_session_id
 
@@ -31,6 +37,36 @@ class GeneralProcessManager(ProcessManager):
             await self.cleanup()
         else:
             await super().kill()
+
+    async def _kill(self) -> None:
+        # 仅限本次 CreateProcess 直接启动、已跟踪到同一主体的通用程序。
+        # 自定义清理、启动器接力、已有子进程或身份不明的目标仍按原进程树处理。
+        process, target = self.process, self.target_process
+        if (
+            isinstance(process, NativeWindowsProcess)
+            and target is not None
+            and target.pid == process.pid
+            and process.returncode is None
+        ):
+            await asyncio.to_thread(self._stop_single_process, process, target)
+            if process.returncode is not None and self.target_process is target:
+                self.target_process = None
+        await super()._kill()
+
+    @staticmethod
+    def _stop_single_process(process: NativeWindowsProcess, target: psutil.Process) -> None:
+        try:
+            if (
+                not target.is_running()
+                or target.ppid() != os.getpid()
+                or target.children()
+                or process.returncode is not None
+            ):
+                return
+            # 用启动时持有的进程句柄结束，避免启动 taskkill 后再按 PID 查找。
+            process.terminate_and_wait(timeout=1.0)
+        except (OSError, psutil.Error):
+            pass  # 父类还会检查退出状态，必要时执行原有的清理和等待。
 
 
 class CleanupFailed(RuntimeError):
@@ -101,13 +137,27 @@ class ProcessTracker:
 
     @staticmethod
     def matches(proc: psutil.Process, targets: list[GeneralTaskKillData]) -> bool:
-        name, path = proc.name(), proc.exe()
-        return any(
-            name.casefold() == target.Name.casefold()
-            and ntpath.normcase(ntpath.normpath(path))
-            == ntpath.normcase(ntpath.normpath(target.Path))
-            for target in targets
-        )
+        name = proc.name()
+        rules = [
+            target for target in targets
+            if process_name_pattern(target.Name, target.NameMode).fullmatch(name)
+        ]
+        if any(not t.Path for t in rules):
+            return True
+        if not rules:
+            return False
+        exe = PureWindowsPath(ntpath.normpath(proc.exe()))
+        if not exe.is_absolute():
+            raise psutil.AccessDenied(proc.pid)
+        for rule in rules:
+            scope = PureWindowsPath(ntpath.normpath(rule.Path))
+            if rule.Directory:
+                # 枚举正在运行的进程即可覆盖任意深度，且不会误中同名前缀的相邻目录。
+                if exe.parent.is_relative_to(scope):
+                    return True
+            elif exe == scope:
+                return True
+        return False
 
     def candidates(
         self, targets: list[GeneralTaskKillData], mode: str
@@ -116,7 +166,7 @@ class ProcessTracker:
             tuple(self.owned.values()) if mode == "Tracked" else psutil.process_iter()
         )
         matched, inaccessible = [], []
-        names = {target.Name.casefold() for target in targets}
+        names = [process_name_pattern(t.Name, t.NameMode) for t in targets]
         session = (
             get_process_session_id() if mode == "Session" and os.name == "nt" else None
         )
@@ -125,8 +175,6 @@ class ProcessTracker:
                 if not proc.is_running():
                     continue
                 if mode != "Force" and not _in_execution_session(proc.pid):
-                    continue
-                if proc.name().casefold() not in names:
                     continue
                 if session is not None:
                     try:
@@ -142,8 +190,9 @@ class ProcessTracker:
             except psutil.AccessDenied:
                 # 名称已匹配但路径读不到时不能冒险终止，也不能报告清理成功。
                 try:
-                    if proc.name().casefold() in names:
-                        inaccessible.append(f"PID {proc.pid} 无法核验路径")
+                    name = proc.name()
+                    if any(pattern.fullmatch(name) for pattern in names):
+                        inaccessible.append(f"PID {proc.pid} 无法核验进程身份或路径")
                 except psutil.NoSuchProcess:
                     pass
                 except psutil.AccessDenied:
@@ -153,10 +202,15 @@ class ProcessTracker:
 
     async def cleanup(self, targets: list[GeneralTaskKillData], mode: str) -> None:
         tree_members: dict[int, psutil.Process] = {}
+        current = psutil.Process()
+        protected = {p.pid for p in current.parents()}
+        protected.add(current.pid)
         for attempt in range(3):
             if mode == "Tracked":
                 await asyncio.to_thread(self.collect_children)
             matched, _ = await asyncio.to_thread(self.candidates, targets, mode)
+            if any(proc.pid in protected for proc in matched):
+                raise CleanupFailed("清理清单匹配到 MASS 自身或其父进程，请缩小匹配范围")
             for proc in matched:
                 try:
                     # 发送终止命令前重新核对身份，避免复用 PID 或路径快照。

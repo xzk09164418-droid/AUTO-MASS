@@ -19,6 +19,7 @@ Item {
     signal finished()
 
     property bool running: false
+    property bool canSkip: true
     property real frame: 0
     readonly property real fps: 25
     readonly property int endFrame: 452
@@ -52,6 +53,7 @@ Item {
 
     // 后端到 100% 即以最短方式收尾：不再等动画走完，原背景色由中心铺满后直接进入主页
     property bool quickExitOnReady: false
+    property int exitMs: 380
     property bool exiting: false
     property real exitP: 0
     function quickExit() {
@@ -66,7 +68,7 @@ Item {
         property: "exitP"
         from: 0
         to: 1
-        duration: 380
+        duration: boot.exitMs
         easing.type: Easing.InOutCubic
         onFinished: {
             boot.done = true
@@ -75,12 +77,14 @@ Item {
     }
 
     function skip() {
+        if (!canSkip) return
         done = true
         frame = endFrame
         finished()
     }
 
     function replay() {
+        exitAnim.stop()
         frame = 0
         idle = 0
         done = false
@@ -561,6 +565,7 @@ Item {
 
     MouseArea {
         anchors.fill: parent
+        enabled: boot.canSkip
         cursorShape: Qt.PointingHandCursor
         onClicked: boot.skip()
     }
@@ -570,6 +575,7 @@ Item {
         anchors.bottom: parent.bottom
         anchors.margins: 48
         text: "SKIP ▸"
+        visible: boot.canSkip
         opacity: 1 - T.ramp(boot.frame, 418, 428)
         color: Theme.muted
         font.family: Theme.font

@@ -155,7 +155,9 @@ def cleanup_orphan_display() -> None:
 
     if remove_display_index(index):
         logger.info(f"已清理上次遗留的虚拟显示器（index={index}, pid={pid}）")
-    _clear_state()
+        _clear_state()
+    else:
+        logger.warning(f"未能清理遗留的虚拟显示器，保留记账（index={index}, pid={pid}）")
 
 
 def _has_real_output() -> bool:
@@ -650,8 +652,11 @@ class _DesktopGuard:
         self._sync_display_hold()
         if display is None:
             return
-        with suppress(Exception):
+        try:
             await asyncio.to_thread(display.close)
+        except Exception as exc:
+            logger.warning(f"拆除虚拟显示器失败，保留记账（{reason}）: {exc}")
+            return
         _clear_state()
         logger.info(f"已拆除虚拟显示器（{reason}）")
 
@@ -713,9 +718,13 @@ async def probe_virtual_display_driver():
             results=[item("installed", False, "当前系统不支持")],
         )
 
-    from app.utils.platform.vdd import VddStatus, probe
+    def probe_driver():
+        # 首次加载平台模块也可能等待磁盘，不能让健康检查和队列一起等待。
+        from app.utils.platform.vdd import VddStatus, probe
 
-    result = await asyncio.to_thread(probe)
+        return VddStatus, probe()
+
+    VddStatus, result = await asyncio.to_thread(probe_driver)
     if result.status is VddStatus.NOT_INSTALLED:
         return VirtualDisplayCheckOut(
             message="未安装 Parsec 虚拟显示驱动",
@@ -807,13 +816,28 @@ async def check_virtual_display_driver():
                 results=results,
             )
 
+        async def run_locked_thread(operation):
+            # 取消不能打断驱动线程；等操作结束后才传播取消并释放检测锁。
+            worker = asyncio.create_task(asyncio.to_thread(operation))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                while not worker.done():
+                    with suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(worker)
+                if not worker.cancelled():
+                    worker.exception()
+                raise
+
         mode = parse_mode(Config.get("Display", "VirtualDisplayMode"))
         display = VirtualDisplay(mode=mode)
         try:
-            await asyncio.to_thread(display.__enter__)
-        except Exception as exc:
+            await run_locked_thread(display.__enter__)
+        except BaseException as exc:
             with suppress(Exception):
-                await asyncio.to_thread(display.close)
+                await run_locked_thread(display.close)
+            if not isinstance(exc, Exception):
+                raise
             results.append(item("effective", False, f"挂载失败: {exc}"))
             return VirtualDisplayCheckOut(
                 message="驱动可调用，但挂载虚拟显示器失败",
@@ -845,7 +869,7 @@ async def check_virtual_display_driver():
                 )
                 message = "驱动不支持所选的分辨率或刷新率，请换一档"
         finally:
-            await asyncio.to_thread(display.close)
+            await run_locked_thread(display.close)
 
     return VirtualDisplayCheckOut(
         message=message,

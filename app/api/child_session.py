@@ -5,14 +5,17 @@ from __future__ import annotations
 import ipaddress
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 from pydantic import BaseModel, Field
 
+from app.api.local_guard import require_local
 from app.core.child_session import ChildSessionManager
 from app.models.schema import ChildSessionLeaseProcessData, OutBase
 from app.utils import get_logger
 
-router = APIRouter(prefix="/api/child-session", tags=["本地远程桌面"])
+router = APIRouter(
+    prefix="/api/child-session", tags=["本地远程桌面"], dependencies=[Depends(require_local)]
+)
 logger = get_logger("远程桌面 API")
 
 

@@ -2,7 +2,6 @@ using System;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 using BetterGenshinImpact.Service.ChildSession;
 using DrawingSize = System.Drawing.Size;
@@ -17,7 +16,6 @@ namespace BetterGenshinImpact.View.Controls.ChildSession
         private const short VariantTrue = -1;
         private const int RedirectAudioToClient = 0;
         private const int DisableRemoteAudio = 2;
-        private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(1);
 
         private static readonly RemoteKey LeftWindowsKey = new RemoteKey(0x5B, true);
         private static readonly RemoteKey DKey = new RemoteKey(0x20, false);
@@ -30,7 +28,6 @@ namespace BetterGenshinImpact.View.Controls.ChildSession
         private bool _disconnectRequested;
         private bool _sendSystemShortcutsToRemote = true;
         private bool _audioMuted;
-        private DrawingSize? _pendingReconnectDesktopSize;
         private bool _smartSizingEnabled = true;
         private bool _inputBlocked;
         private DrawingSize _remoteDesktopSize;
@@ -261,59 +258,22 @@ namespace BetterGenshinImpact.View.Controls.ChildSession
             ChildSessionNativeMethods.SetRdpInputWindowEnabled(Handle, !blocked);
         }
 
-        internal void ReconnectToChildSession(DrawingSize desktopSize)
-        {
-            if (_disconnectRequested || _pendingReconnectDesktopSize.HasValue)
-            {
-                _pendingReconnectDesktopSize = desktopSize;
-                return;
-            }
-
-            if (ConnectedState == 0)
-            {
-                ConnectToChildSession(desktopSize);
-                return;
-            }
-
-            _pendingReconnectDesktopSize = desktopSize;
-            try
-            {
-                if (!DisconnectCore())
-                {
-                    _pendingReconnectDesktopSize = null;
-                    ConnectToChildSession(desktopSize);
-                }
-            }
-            catch
-            {
-                _pendingReconnectDesktopSize = null;
-                throw;
-            }
-        }
-
         internal void DisconnectSession()
-        {
-            _pendingReconnectDesktopSize = null;
-            DisconnectCore();
-        }
-
-        private bool DisconnectCore()
         {
             if (IsHandleCreated)
             {
                 ChildSessionNativeMethods.ClearRdpInputWindowCache(Handle);
             }
 
-            if (ConnectedState == 0)
+            if (_disconnectRequested || ConnectedState == 0)
             {
-                return false;
+                return;
             }
 
             _disconnectRequested = true;
             try
             {
                 InvokeComMethod(GetRequiredOcx(), "Disconnect");
-                return true;
             }
             catch
             {
@@ -444,24 +404,10 @@ namespace BetterGenshinImpact.View.Controls.ChildSession
             if (_disconnectRequested)
             {
                 _disconnectRequested = false;
-                if (_pendingReconnectDesktopSize.HasValue && !IsDisposed && !Disposing)
+                var discHandler = SessionDisconnected;
+                if (discHandler != null)
                 {
-                    try
-                    {
-                        BeginInvoke(new Action(ConnectPendingReconnect));
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        _pendingReconnectDesktopSize = null;
-                    }
-                }
-                else
-                {
-                    var discHandler = SessionDisconnected;
-                    if (discHandler != null)
-                    {
-                        discHandler(this, EventArgs.Empty);
-                    }
+                    discHandler(this, EventArgs.Empty);
                 }
                 return;
             }
@@ -502,39 +448,6 @@ namespace BetterGenshinImpact.View.Controls.ChildSession
                 message,
                 disconnectReason,
                 extendedDisconnectReason);
-        }
-
-        private async void ConnectPendingReconnect()
-        {
-            await Task.Delay(ReconnectDelay);
-
-            var desktopSize = _pendingReconnectDesktopSize;
-            _pendingReconnectDesktopSize = null;
-            if (!desktopSize.HasValue || IsDisposed || Disposing)
-            {
-                return;
-            }
-
-            try
-            {
-                ConnectToChildSession(desktopSize.Value);
-            }
-            catch (Exception exception)
-            {
-                if (exception is COMException ||
-                    exception is TargetInvocationException ||
-                    exception is InvalidOperationException)
-                {
-                    var actualException = exception.GetBaseException();
-                    var comException = actualException as COMException;
-                    var errorCode = comException != null ? comException.ErrorCode : 0;
-                    ReportConnectionFailure(
-                        string.Format("RDP 自动重新连接失败：{0}", actualException.Message),
-                        errorCode);
-                    return;
-                }
-                throw;
-            }
         }
 
         private void OnFatalError(int errorCode)

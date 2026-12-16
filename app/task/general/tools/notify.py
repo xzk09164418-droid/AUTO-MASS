@@ -19,7 +19,6 @@
 
 #   Contact: DLmaster_361@163.com
 
-from app.core import Config
 from app.core.notify import (
     DispatchResult,
     dispatch_task_report,
@@ -27,7 +26,7 @@ from app.core.notify import (
 )
 from app.models.config import GeneralUserConfig
 from app.models.notification import NotifyPayload
-from app.task.notify_core import push_proxy_result
+from app.task.notify_core import push_proxy_result, render_report_html
 from app.utils import get_logger
 
 logger = get_logger("通用通知工具")
@@ -55,17 +54,17 @@ async def push_notification(
             f"结束时间: {message['end_time']}\n"
             f"通用脚本执行结果: {message['user_result']}\n\n"
         )
-        template = Config.notify_env.get_template("general_statistics.html")
+        targets = statistic_targets(
+            user_config, failed=bool(message.get("notification_failed", False))
+        )
 
         return await dispatch_task_report(
             NotifyPayload(
                 title=title,
                 text=message_text,
-                html=template.render(message),
+                html=await render_report_html("general_statistics.html", message, targets),
             ),
-            statistic_targets(
-                user_config, failed=bool(message.get("notification_failed", False))
-            ),
+            targets,
             task_info,
         )
 

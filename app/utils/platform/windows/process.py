@@ -2,6 +2,8 @@ import asyncio
 import os
 import subprocess
 
+import psutil
+
 from ..common.process_runner import ProcessRunner
 
 # 强制清理时连续执行 taskkill /F /T 的次数（需求：到时或结束时直接调用 taskkill /F /T 强杀 3 遍）
@@ -48,7 +50,7 @@ class WindowsProcessPlatform:
         kill_tree: bool = True,
         passes: int = FORCE_KILL_PASSES,
     ) -> tuple[bool, str]:
-        """用 taskkill /F /T 连续强杀进程（默认强杀 3 遍），返回 (是否成功, 失败原因)。"""
+        """按原间隔对仍存活的同一进程树重试，默认最多三轮。"""
 
         args = ["taskkill", "/F"]
         if kill_tree:
@@ -59,7 +61,18 @@ class WindowsProcessPlatform:
         last_error = ""
         total_passes = max(1, int(passes))
 
+        try:
+            target = psutil.Process(pid)
+        except psutil.NoSuchProcess:
+            return True, ""
+        except psutil.AccessDenied:
+            target = None
+
         for attempt in range(total_passes):
+            # is_running 同时校验创建时间。原进程消失后重发 /PID
+            # 无法再命中原进程树，且可能误伤刚好复用了编号的程序。
+            if target is not None and not target.is_running():
+                return True, ""
             result = await ProcessRunner.run_process(*args)
             if result.returncode == 0:
                 any_succeeded = True
@@ -67,6 +80,8 @@ class WindowsProcessPlatform:
                 output = result.stderr.strip() or result.stdout.strip() or "无错误信息"
                 last_error = f"返回码: {result.returncode}, 原因: {output}"
             if attempt + 1 < total_passes:
+                if target is not None and not target.is_running():
+                    return True, ""
                 await asyncio.sleep(0.1)
 
         if any_succeeded:

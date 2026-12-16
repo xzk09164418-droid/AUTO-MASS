@@ -21,22 +21,174 @@
 #   Contact: DLmaster_361@163.com
 
 
-import argparse
-import ctypes
-import logging
 import os
 import sys
-import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from time import perf_counter
-from typing import Any
+
+
+# 入口必须能在服务模块尚未加载时安装缓存。新建分身高负载时，
+# 单独导入缓存加载器本身也可能在读取第一个 pyc 时阻塞数秒。
+def _use_startup_cache(root: Path) -> Callable[[], int] | None:
+    """保留 Python 的源码查找和有效性校验，只替换启动期的 pyc 读取。"""
+    if (
+        sys.implementation.name != "cpython"
+        or sys.flags.optimize
+        or sys.pycache_prefix
+        or Path(sys.base_prefix) != root / "python"
+    ):
+        return None
+
+    bundle = root / "python" / f"mass-startup-{sys.implementation.cache_tag}.zip"
+    if not os.path.isfile(bundle):
+        return None
+
+    import io
+    import zipfile
+    from importlib.machinery import (
+        BYTECODE_SUFFIXES,
+        EXTENSION_SUFFIXES,
+        SOURCE_SUFFIXES,
+        ExtensionFileLoader,
+        FileFinder,
+        SourceFileLoader,
+        SourcelessFileLoader,
+    )
+
+    # 使用一次顺序读取。ZipFile 只索引内存中的未压缩成员，绝不解压到源码目录。
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(bundle.read_bytes()))
+    except (OSError, ValueError, NotImplementedError, zipfile.BadZipFile):
+        return None
+
+    members = {}
+    deferred: dict[str, bytes] = {}
+    folders = set()
+    reads = 0
+    suffix = f".{sys.implementation.cache_tag}.pyc"
+
+    def finder_directory(path: str) -> str:
+        directory = os.path.dirname(os.path.dirname(path))
+        # 包的 __init__ 由上一级目录的 FileFinder 解析。
+        if os.path.basename(path) == "__init__" + suffix:
+            return os.path.dirname(directory)
+        return directory
+
+    for entry in archive.infolist():
+        name = entry.filename
+        if (
+            entry.compress_type != zipfile.ZIP_STORED
+            or not name.startswith(("app/", "python/Lib/"))
+            or not name.endswith(suffix)
+            or "\\" in name
+            or ":" in name
+            or ".." in name.split("/")
+        ):
+            continue
+        path = os.path.join(str(root), name.replace("/", os.sep))
+        parent = os.path.dirname(path)
+        if os.path.basename(parent) == "__pycache__":
+            members[path] = entry
+            folders.add(finder_directory(path))
+
+    class StartupLoader(SourceFileLoader):
+        def get_data(self, path: str) -> bytes:
+            nonlocal reads
+            data = deferred.pop(path, None)
+            if data is not None:
+                return data
+            member = members.pop(path, None)
+            current = archive
+            if current is not None and member is not None:
+                try:
+                    data = current.read(member)
+                    reads += 1
+                    return data
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                    pass
+            return super().get_data(path)
+
+    # 不向 sys.path 增加目录，不接管自定义查找器。扩展模块仍使用原加载方式。
+    installed = {}
+    for folder in folders:
+        previous = sys.path_importer_cache.get(folder)
+        if folder in sys.path_importer_cache and type(previous) is not FileFinder:
+            continue
+        finder = FileFinder(
+            folder,
+            (ExtensionFileLoader, EXTENSION_SUFFIXES),
+            (StartupLoader, SOURCE_SUFFIXES),
+            (SourcelessFileLoader, BYTECODE_SUFFIXES),
+        )
+        installed[folder] = (previous, finder)
+        sys.path_importer_cache[folder] = finder
+
+    def release() -> int:
+        nonlocal archive
+        # 登录后的第一次切页可能远晚于启动。仅保留尚未导入的业务与通知模板模块，
+        # 每个模块首次使用即释放，避免虚拟显示器等按需入口再次等待跨会话读盘。
+        keep = set()
+        if archive is not None and os.getenv("AUTO_MAS_EXECUTION_SESSION_ID"):
+            lazy = (
+                "app/",
+                "python/Lib/site-packages/jinja2/",
+                "python/Lib/site-packages/markupsafe/",
+            )
+            for path, entry in list(members.items()):
+                if not entry.filename.startswith(lazy):
+                    continue
+                try:
+                    deferred[path] = archive.read(entry)
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+                    continue
+                keep.add(finder_directory(path))
+        for folder, (previous, finder) in installed.items():
+            if folder in keep:
+                continue
+            if sys.path_importer_cache.get(folder) is finder:
+                if previous is None:
+                    sys.path_importer_cache.pop(folder, None)
+                else:
+                    sys.path_importer_cache[folder] = previous
+        installed.clear()
+        members.clear()
+        if archive is not None:
+            archive.close()
+            archive = None
+        return reads
+
+    return release
+
 
 current_dir = Path(__file__).resolve().parent
 if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 if __name__ == "__main__" and os.getenv("AUTO_MAS_SUPERVISED") != "1":
     os.chdir(current_dir)
+
+_release_cache = None
+if __name__ == "__main__" and (
+    os.environ.pop("AUTO_MAS_BRIDGE_CACHE", "") == "1"
+    or os.getenv("AUTO_MAS_EXECUTION_SESSION_ID")
+):
+    _release_cache = _use_startup_cache(current_dir)
+
+import argparse  # noqa: E402
+import asyncio  # noqa: E402
+import ctypes  # noqa: E402
+import logging  # noqa: E402
+import uuid  # noqa: E402
+from time import perf_counter  # noqa: E402
+from typing import Any  # noqa: E402
+
+from app.services.startup_priority import prioritize_startup  # noqa: E402
+
+if __name__ == "__main__":
+    prioritize_startup()
+    if sys.platform == "win32":
+        from app.services.windows_platform import prime_windows_platform
+
+        prime_windows_platform()
 
 from app.utils import (  # noqa: E402
     get_logger,
@@ -71,6 +223,7 @@ if _leaked_venv is not None:
 
 from app.services.instance_identity import (  # noqa: E402
     DEFAULT_PORTS,
+    claim_instance_role,
     configured_backend_host,
     configured_backend_port,
 )
@@ -234,7 +387,7 @@ def _resolve_supervised_port() -> int:
     return DEFAULT_HTTP_PORT
 
 
-@logger.catch
+@logger.catch(reraise=True)
 def main(argv: list[str] | None = None):
     cli_args = parse_cli_args(argv)
     if cli_args.headless:
@@ -259,19 +412,44 @@ def main(argv: list[str] | None = None):
             "受监督模式下不自行提权，当前非管理员，依赖模拟器/窗口操作的功能可能受限"
         )
 
-    import asyncio
-
     from app.core.desktop_runtime import relay_to_execution_session
 
     relay_returncode = asyncio.run(
         relay_to_execution_session(
             list(sys.argv[1:] if argv is None else argv),
             http_port=resolve_http_port(development_environment, cli_args.port),
+            release_bridge_cache=_release_cache,
         )
     )
     if relay_returncode is not None:
         raise SystemExit(relay_returncode)
 
+    with claim_instance_role("backend") as acquired:
+        if not acquired:
+            logger.info("本数据目录已有任务后端，跳过重复启动")
+            return
+        try:
+            app = _create_app(cli_args)
+            http_port = resolve_http_port(development_environment, cli_args.port)
+            logger.info(f"后端监听端口: {http_port} (无窗口模式={bool(cli_args.headless)})")
+            asyncio.run(_run_server(app, http_port))
+        finally:
+            # 应用构建或服务器启动失败时，可能还没有创建后台初始化任务。
+            _release_backend_cache()
+
+
+def _release_backend_cache() -> None:
+    global _release_cache
+    if _release_cache is None:
+        return
+    release, _release_cache = _release_cache, None
+    reads = release()
+    if os.getenv("AUTO_MAS_STARTUP_TRACE") == "1":
+        mode = "分身" if os.getenv("AUTO_MAS_EXECUTION_SESSION_ID") else "本机"
+        logger.info(f"{mode}启动从本地缓存包读取字节码 {reads} 次")
+
+
+def _create_app(cli_args: argparse.Namespace):
     # 主桌面只校验会话配置并转发，不重复加载实际后端使用的业务服务。
     from app.core import Config
     from app.core.restore_bindings import resolve_restore_pools
@@ -280,7 +458,6 @@ def main(argv: list[str] | None = None):
 
     from contextlib import asynccontextmanager, suppress
 
-    import uvicorn
     from fastapi import Depends, FastAPI
     from fastapi.responses import FileResponse
     from fastapi.staticfiles import StaticFiles
@@ -299,7 +476,14 @@ def main(argv: list[str] | None = None):
             name="external-control-mail",
         )
 
-        from app.core.desktop_runtime import watch_execution_session
+        from app.core.desktop_runtime import (
+            _await_bounded,
+            _await_existing_task_bounded,
+            get_bridge_exit_stop_task,
+            is_bridge_exit_closing,
+            mark_bridge_exit_force_needed,
+            watch_execution_session,
+        )
 
         desktop_watch = asyncio.create_task(watch_execution_session())
 
@@ -461,6 +645,7 @@ def main(argv: list[str] | None = None):
                     app.state.background_status = "failed"
                     logger.error(f"后台初始化失败: {timer_error}")
                 else:
+                    await DesktopRecovery.confirm_clean_start()
                     app.state.background_status = "ready"
                     if not warnings:
                         logger.info("后端后台初始化完成")
@@ -471,6 +656,14 @@ def main(argv: list[str] | None = None):
                 app.state.background_status = "failed"
                 app.state.background_error = f"{type(error).__name__}: {error}"
                 logger.exception(f"后台初始化失败: {app.state.background_error}")
+            finally:
+                if _release_cache is not None:
+                    # 主定时器刚创建的首轮检查和首个客户端请求还会导入模块。
+                    # 留出短暂的复用窗口，不阻塞就绪或退出。启动失败时直接释放。
+                    if app.state.background_status == "ready":
+                        asyncio.get_running_loop().call_later(5, _release_backend_cache)
+                    else:
+                        _release_backend_cache()
 
         app.state.background_status = "starting"
         app.state.background_error = None
@@ -508,7 +701,19 @@ def main(argv: list[str] | None = None):
                 await System.cancel_power_task()
 
             await MainTimer.stop()
-            await TaskManager.stop_task("ALL")
+            if is_bridge_exit_closing():
+                existing_stop = get_bridge_exit_stop_task()
+                if existing_stop is not None:
+                    if not existing_stop.done():
+                        if not await _await_existing_task_bounded(existing_stop, timeout=5):
+                            mark_bridge_exit_force_needed()
+                            logger.warning("桥接退出停任务仍未结束（5 秒），继续清理")
+                else:
+                    if not await _await_bounded(TaskManager.stop_task("ALL"), timeout=5):
+                        mark_bridge_exit_force_needed()
+                        logger.warning("等待任务停止超过 5 秒，继续清理")
+            else:
+                await TaskManager.stop_task("ALL")
 
             desktop_watch.cancel()
             with suppress(asyncio.CancelledError):
@@ -525,10 +730,17 @@ def main(argv: list[str] | None = None):
             with suppress(RuntimeError):
                 await System.cancel_power_task()
             await Updater.cancel_download(notify=False)
-            from app.services.obs_replay import ObsReplay
+            # 服务仅在首次使用时创建。没有加载过的模块没有回放需要收尾。
+            if "app.services.obs_replay" in sys.modules:
+                from app.services.obs_replay import ObsReplay
 
-            await ObsReplay.stop()
-            await RuntimeTasks.shutdown()
+                await ObsReplay.stop()
+            if is_bridge_exit_closing():
+                if not await _await_bounded(RuntimeTasks.shutdown(), timeout=5):
+                    mark_bridge_exit_force_needed()
+                    logger.warning("等待后台任务回收超过 5 秒，继续清理")
+            else:
+                await RuntimeTasks.shutdown()
             from app.core.notify import shutdown_community_notifications
 
             await shutdown_community_notifications()
@@ -586,7 +798,7 @@ def main(argv: list[str] | None = None):
     app.add_middleware(InstanceIdentityMiddleware)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -637,26 +849,30 @@ def main(argv: list[str] | None = None):
             name="webui",
         )
 
-    async def run_server():
-        http_port = resolve_http_port(development_environment, cli_args.port)
-        logger.info(f"后端监听端口: {http_port} (无窗口模式={bool(cli_args.headless)})")
-        config = uvicorn.Config(
-            app,
-            host=configured_backend_host(),
-            port=http_port,
-            log_level="info",
-            log_config=None,
-            ws_ping_interval=20.0,
-            ws_ping_timeout=20.0,
-        )
-        server = uvicorn.Server(config)
+    return app
 
-        from app.core import Config
 
-        Config.server = server
-        await server.serve()
+async def _run_server(app, http_port: int) -> None:
+    import uvicorn
 
-    asyncio.run(run_server())
+    from app.core import Config
+    from app.core.desktop_runtime import is_bridge_exit_force_needed
+
+    config = uvicorn.Config(
+        app,
+        host=configured_backend_host(),
+        port=http_port,
+        log_level="info",
+        log_config=None,
+        ws_ping_interval=20.0,
+        ws_ping_timeout=20.0,
+    )
+    server = uvicorn.Server(config)
+    Config.server = server
+    await server.serve()
+    if is_bridge_exit_force_needed():
+        logger.warning("桥接退出清理阶段存在超时未结束的协程，直接结束后端进程以释放端口")
+        os._exit(0)
 
 
 if __name__ == "__main__":

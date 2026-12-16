@@ -21,10 +21,23 @@
 #   Contact: DLmaster_361@163.com
 
 
-from .config import *
-from .ConfigBase import *
-from .emulator import *
-from .schema import *
-from .task import *
+from importlib import import_module
+
+from .ConfigBase import ConfigBase as ConfigBase
 
 __all__ = ["ConfigBase", "config", "schema", "emulator", "task"]
+
+
+def __getattr__(name: str):
+    """保留原有包级导出，Qt 的路径工具无需构造全部 API 模型。"""
+    if name in __all__:
+        return import_module(f".{name}", __name__)
+    if not name.startswith("_"):
+        # 按原来星号导入的覆盖顺序查找旧的直接引用。
+        for module in ("task", "schema", "emulator", "ConfigBase", "config"):
+            source = import_module(f".{module}", __name__)
+            if hasattr(source, name):
+                value = getattr(source, name)
+                globals()[name] = value
+                return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

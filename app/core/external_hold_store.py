@@ -16,16 +16,24 @@ class ExternalHoldStore:
         self.path = path
 
     def load(self) -> dict:
+        if self.path.is_file():
+            # 正常启动只读既有快照，仍由 SQLite 处理锁和日志。首次建表或
+            # 需要回滚未完成事务时，交给下方的读写连接恢复。
+            uri = self.path.absolute().as_uri() + "?mode=ro"
+            try:
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    row = db.execute("SELECT value FROM state WHERE id=1").fetchone()
+                if row:
+                    return json.loads(row[0])
+            except sqlite3.OperationalError:
+                pass
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
             )
-            row = db.execute("SELECT value FROM state WHERE id=1").fetchone()
-        return (
-            json.loads(row[0])
-            if row
-            else {
+            initial = {
                 "holds": {},
                 "requests": {},
                 "released": {},
@@ -39,7 +47,12 @@ class ExternalHoldStore:
                 "mail": {},
                 "outbox": {},
             }
-        )
+            db.execute(
+                "INSERT OR IGNORE INTO state(id,value) VALUES(1,?)",
+                (json.dumps(initial, ensure_ascii=False),),
+            )
+            row = db.execute("SELECT value FROM state WHERE id=1").fetchone()
+            return json.loads(row[0])
 
     def save(self, state: dict) -> None:
         # SQLite 的事务替换保证断电/异常时仍可读取上一次完整状态。

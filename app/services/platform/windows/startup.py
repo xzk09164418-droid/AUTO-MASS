@@ -62,7 +62,7 @@ class WindowsStartupManager:
                     <RunOnlyIfIdle>false</RunOnlyIfIdle>
                     <WakeToRun>false</WakeToRun>
                     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-                    <Priority>7</Priority>
+                    <Priority>4</Priority>
                 </Settings>
                 <Actions Context="Author">
                     <Exec>

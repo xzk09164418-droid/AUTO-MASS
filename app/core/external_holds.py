@@ -53,14 +53,20 @@ class ExternalHolds:
     async def initialize(self) -> None:
         async with self.lock:
             if self.state is None:
-                self.state = await asyncio.to_thread(self.store.load)
+                candidate = await asyncio.to_thread(self.store.load)
                 # 旧进程不会跨本程序重启继续由本调度器管理；占用本身仍保留。
-                candidate = copy.deepcopy(self.state)
+                recovered = False
                 for hold in candidate["holds"].values():
                     if hold["state"] == "stopping":
                         hold["state"] = "failed"
                         hold["message"] = "程序重启，无法确认之前的停止结果；请重新申请"
-                await self._commit(candidate)
+                        recovered = True
+                if recovered:
+                    await self._commit(candidate)
+                else:
+                    # 未发生恢复时不重复写回相同的快照。
+                    self.state = candidate
+                    self.changed.set()
             await self._expire()
 
     async def _commit(self, candidate: dict) -> None:
