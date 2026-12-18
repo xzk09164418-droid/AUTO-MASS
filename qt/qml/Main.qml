@@ -194,10 +194,11 @@ Window {
     }
 
     Item {
-        width: 1920; height: 1080
-        anchors.centerIn: parent
-        scale: Math.min(root.width / width, root.height / height)
-        clip: true
+        // 按参考画面等比缩放，启动层在缩放后的坐标系内铺满窗口。
+        scale: Math.min(root.width / bootSeq.implicitWidth, root.height / bootSeq.implicitHeight)
+        width: root.width / scale
+        height: root.height / scale
+        transformOrigin: Item.TopLeft
         visible: root.frontendOpen && !root.booted && !root.loadFailed
         BootSequence {
             id: bootSeq

@@ -16,6 +16,9 @@ import "Tracks.js" as T
 Item {
     id: boot
 
+    implicitWidth: 1920
+    implicitHeight: 1080
+
     signal finished()
 
     property bool running: false
@@ -123,19 +126,23 @@ Item {
         font.letterSpacing: 7
     }
 
+    // 底色铺满窗口，动画坐标和收尾模糊层仍使用原来的参考尺寸。
+    Rectangle {
+        anchors.fill: parent
+        color: boot.field
+        visible: opening.opacity < 1
+    }
     Item {
         id: content
-        anchors.fill: parent
+        width: boot.implicitWidth
+        height: boot.implicitHeight
+        x: (boot.width - width) / 2
+        y: (boot.height - height) / 2
         layer.enabled: boot.frame > 420
         layer.effect: MultiEffect {
             blurEnabled: true
             blurMax: 24
             blur: 0.6 * T.ramp(boot.frame, 420, 446)
-        }
-
-        Rectangle {
-            anchors.fill: parent
-            color: boot.field
         }
 
         // ── 接入输入 ──────────────────────────────────────────────────────
@@ -486,8 +493,11 @@ Item {
     // ── 收尾：原背景色由中心铺满（不缩放） ─────────────────────────────────
     Rectangle {
         readonly property real p: Math.max(T.easeInOut(T.ramp(boot.frame, 420, 446)), boot.exitP)
+        // 按对角线等比放大，让收尾圆在原来的进度盖住四角。
+        readonly property real diameter: 2300 * Math.hypot(boot.width, boot.height)
+                                             / Math.hypot(content.width, content.height)
         z: 100
-        width: 2300 * p
+        width: diameter * p
         height: width
         radius: width / 2
         x: (parent.width - width) / 2
@@ -500,7 +510,7 @@ Item {
     Item {
         id: progressStrip
         x: (parent.width - 520) / 2
-        y: 968
+        y: content.y + 968
         width: 520
         height: 40
         opacity: T.ramp(boot.frame, 41, 52) * (1 - T.ramp(boot.frame, 412, 424))
@@ -549,6 +559,7 @@ Item {
 
     // ── 黑场标志 ─────────────────────────────────────────────────────────
     Rectangle {
+        id: opening
         anchors.fill: parent
         color: "#000000"
         opacity: 1 - T.ramp(boot.frame, 32, 38)
